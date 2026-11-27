@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         QuarkAutoAssistant
 // @namespace    quark-auto-save
-// @version      6.4.5
+// @version      6.4.6
 // @description  夸克网盘平台层：个人页清理（等列表就绪 → 滚动全量统计 → 删过期文件 → 逐条复核后清记录）→ unsafeWindow 挂起门 → 恢复后全量下载 → acg 唤起时走完下载即关页（不等 FDM）；FDM 完成后的云端删除走后台异步轮询。按 quarkStatus 快照归纳的列表状态机（loading/empty/bottom/middle）驱动扫描与就绪判断，持续 loading 有上限，扫描未确认自动重试一轮；含 FDM 本地桥（127.0.0.1:8732）、UI、DOM 工具、暂停控制（转存逻辑交给桥接脚本）
 // @match        https://pan.quark.cn/*
 // @downloadURL https://github.com/WayneFerdon/acg.ripImprove/raw/refs/heads/main/quarkAutoAssistant.user.js
@@ -1001,6 +1001,37 @@
   }
 
 
+  /* 把 API 弹窗里的直链按「文件保存时间」升序排好再点击：
+   * 列表里的 mtime 形如 "YYYY-MM-DD HH:mm(:ss)"，字典序即时间序；
+   * 先保存的先下载，FDM 按点击顺序入队。fid 找不到时按文件名兜底；
+   * 没有时间信息的排在有时间的后面，并保持原有相对顺序（稳定排序）。 */
+  function sortLinksBySavedTime(links, fileByFid) {
+    const byName = new Map();
+    if (fileByFid) {
+      for (const f of fileByFid.values()) {
+        if (f && f.name && !byName.has(f.name)) byName.set(f.name, f);
+      }
+    }
+    const mtimeOf = (l) => {
+      const byFid = l && l.fid && fileByFid ? fileByFid.get(l.fid) : null;
+      const f = byFid || (l && l.filename ? byName.get(l.filename) : null);
+      return String((f && f.mtime) || '').trim();
+    };
+    const hasTime = (t) => /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(t);
+    return (Array.isArray(links) ? links : [])
+      .map((l, i) => ({ l, i, t: mtimeOf(l) }))
+      .sort((a, b) => {
+        const ta = hasTime(a.t), tb = hasTime(b.t);
+        if (ta && tb) {
+          if (a.t !== b.t) return a.t < b.t ? -1 : 1;
+        } else if (ta !== tb) {
+          return ta ? -1 : 1;
+        }
+        return a.i - b.i;
+      })
+      .map(x => x.l);
+  }
+
   async function autoDownloadWorkflow(opts = {}) {
     const { throttle = THROTTLE, waitForBusy = false, targetFids = null, ignoreBusy = false } = opts;
     const result = {
@@ -1135,6 +1166,11 @@
         return result;
       }
       log(`★ 获取到 ${links.length} 个下载链接`);
+      /* 点击前按保存时间升序排列：早保存的先入 FDM，下载顺序与时间顺序一致 */
+      const sortedLinks = sortLinksBySavedTime(links, fileByFid);
+      const reordered = sortedLinks.some((l, i) => l !== links[i]);
+      if (reordered) log('  ↕ 已按保存时间排序（先保存的先下载）');
+      links.splice(0, links.length, ...sortedLinks);
       if (links.length < selected) {
         warn(`  ⚠️ 直链 ${links.length} 个 < 已勾选 ${selected} 个：下载助手只返回了部分（可能被截断），未返回的本次不会下载`);
       }

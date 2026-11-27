@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         QuarkAutoAssistant
 // @namespace    quark-auto-save
-// @version      6.4.6
+// @version      6.4.7
 // @description  夸克网盘平台层：个人页清理（等列表就绪 → 滚动全量统计 → 删过期文件 → 逐条复核后清记录）→ unsafeWindow 挂起门 → 恢复后全量下载 → acg 唤起时走完下载即关页（不等 FDM）；FDM 完成后的云端删除走后台异步轮询。按 quarkStatus 快照归纳的列表状态机（loading/empty/bottom/middle）驱动扫描与就绪判断，持续 loading 有上限，扫描未确认自动重试一轮；含 FDM 本地桥（127.0.0.1:8732）、UI、DOM 工具、暂停控制（转存逻辑交给桥接脚本）
 // @match        https://pan.quark.cn/*
 // @downloadURL https://github.com/WayneFerdon/acg.ripImprove/raw/refs/heads/main/quarkAutoAssistant.user.js
@@ -914,6 +914,36 @@
     return hit;
   }
 
+  /* 清理前二次确认：同一个文件可能同时留着「旧的错误任务」和「新的已排队任务」。
+   * /errors 会把旧错误也列出来；若直接清记录并重下，就会把已经排队的任务重复入队。
+   * /queued 按 id 倒序取最新匹配任务，state 为 active/done/stopped 都算"已有任务"，
+   * 用它兜底可把「已排队」排除在清理范围外。 */
+  async function fdmHasNonErrorTask(item) {
+    if (!fdmAvailable() || !item) return false;
+    const urls = item.url ? [String(item.url)] : [];
+    const name = fdmErrNameOf(item);
+    if (!urls.length && !name) return false;
+    try {
+      const r = await fdmRequest('/queued', {
+        method: 'POST',
+        data: { urls, name, windowSec: 7 * 24 * 3600 },
+        timeout: 1500,
+      });
+      return !!(r && r.ok && r.queued);
+    } catch { return false; }
+  }
+
+  /* 纯函数：把匹配到错误任务的文件分成「可清」与「已有非异常任务，跳过」。 */
+  async function pickClearableFdmErrors(hits, isActive) {
+    const clear = [], skip = [];
+    for (const h of (Array.isArray(hits) ? hits : [])) {
+      let active = false;
+      try { active = !!(await isActive(h)); } catch {}
+      (active ? skip : clear).push(h);
+    }
+    return { clear, skip };
+  }
+
   /* 批量下载前 / 看门狗：把 FDM 里处于错误状态的旧任务对应的下载记录清掉，
    * 让这些文件重新进入 pending（否则会被当成"已下载"永远跳过）。 */
   async function reconcileFdmErrors(opts = {}) {
@@ -937,12 +967,23 @@
       log(`♻️ FDM 异常任务 ${items.length} 个，但当前下载记录里没有需要重下的匹配项`);
       return { ok: true, cleared: 0, errors: items.length, fids: [] };
     }
-    const fids = hit.map(h => h.fid);
+    /* 关键：先按 FDM 当前状态剔除「已排队 / 下载中 / 已完成」的任务，
+     * 它们对应的记录必须保留，否则会被重复触发下载。 */
+    const plan = await pickClearableFdmErrors(hit, h => fdmHasNonErrorTask(h.item));
+    if (plan.skip.length) {
+      log(`♻️ 跳过 ${plan.skip.length} 条：FDM 已有非异常任务（排队/下载中/已完成）` +
+          plan.skip.slice(0, 8).map(h => h.name || h.fid.slice(0, 8)).join('、'));
+    }
+    if (!plan.clear.length) {
+      return { ok: true, cleared: 0, errors: items.length, fids: [], skipped: plan.skip.length };
+    }
+    const fids = plan.clear.map(h => h.fid);
     clearDlRecordsFids(fids);
-    log(`♻️ FDM 异常任务 ${items.length} 个，匹配到 ${hit.length} 条下载记录，已清理并重新下载：` +
-        hit.slice(0, 8).map(h => h.name || h.fid.slice(0, 8)).join('、') + (hit.length > 8 ? '…' : ''));
+    log(`♻️ FDM 异常任务 ${items.length} 个，匹配到 ${hit.length} 条下载记录（跳过已排队 ${plan.skip.length} 条），` +
+        `已清理 ${fids.length} 条：` +
+        plan.clear.slice(0, 8).map(h => h.name || h.fid.slice(0, 8)).join('、') + (plan.clear.length > 8 ? '…' : ''));
     refreshGray();
-    return { ok: true, cleared: hit.length, errors: items.length, fids, names: hit.map(h => h.name) };
+    return { ok: true, cleared: fids.length, errors: items.length, fids, names: plan.clear.map(h => h.name), skipped: plan.skip.length };
   }
 
   /* ===== FDM 失败看门狗 =====

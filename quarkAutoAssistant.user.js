@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         QuarkAutoAssistant
 // @namespace    quark-auto-save
-// @version      6.4.8
+// @version      6.4.9
 // @description  夸克网盘平台层：个人页清理（等列表就绪 → 滚动全量统计 → 删过期文件 → 逐条复核后清记录）→ unsafeWindow 挂起门 → 恢复后全量下载 → acg 唤起时走完下载即关页（不等 FDM）；FDM 完成后的云端删除走后台异步轮询。清记录有三道保险（删除结果可信才清、连续两轮确认缺失才清、全程审计留痕）；含 FDM 本地桥（127.0.0.1:8732）、UI、DOM 工具、暂停控制（转存逻辑交给桥接脚本）
 // @match        https://pan.quark.cn/*
 // @downloadURL https://github.com/WayneFerdon/acg.ripImprove/raw/refs/heads/main/quarkAutoAssistant.user.js
@@ -1009,8 +1009,45 @@
     return { clear, skip };
   }
 
+  /* /pending 里的条目 = 本地确实下完并已搬运：这些文件的记录永远不能被异常任务反清。
+   * 返回 { paths:Set, names:Set }；桥不可达时返回 null（不阻断，只是少一道保险）。 */
+  async function fdmPendingKeys() {
+    if (!fdmAvailable()) return null;
+    try {
+      const r = await fdmRequest('/pending', { timeout: 2500 });
+      if (!r || r.ok !== true) return null;
+      const paths = new Set(), names = new Set();
+      for (const it of (Array.isArray(r.items) ? r.items : [])) {
+        if (!it) continue;
+        const p = urlPathOf(it.url || '');
+        if (p) paths.add(p);
+        const n = fdmStripDupSuffix(String(it.name || '').trim());
+        if (n) names.add(n);
+        try {
+          const f = new URL(String(it.url || '')).searchParams.get('filename');
+          const fn = fdmStripDupSuffix(String(f || '').trim());
+          if (fn) names.add(fn);
+        } catch {}
+      }
+      return { paths, names };
+    } catch { return null; }
+  }
+  function fdmPendingHas(keys, item) {
+    if (!keys || !item) return false;
+    const p = urlPathOf(item.url || '') || String(item.path || '');
+    if (p && keys.paths.has(p)) return true;
+    const n = fdmStripDupSuffix(String(item.name || '').trim());
+    return !!(n && keys.names.has(n));
+  }
+
   /* 批量下载前 / 看门狗：把 FDM 里处于错误状态的旧任务对应的下载记录清掉，
-   * 让这些文件重新进入 pending（否则会被当成"已下载"永远跳过）。 */
+   * 让这些文件重新进入 pending（否则会被当成"已下载"永远跳过）。
+   *
+   * 2026-11-28 加固：清之前逐条过闸，任一条不满足就保留记录——
+   *   ① 记录刚写下不到 10 分钟（刚点完下载就报的错不算数）
+   *   ② 文件已在 /pending（本地确实下完并搬走）
+   *   ③ 文件不在当前目录的完整快照里（不归本页管，绝不在别的目录里清）
+   *   ④ FDM 里还有非异常任务（排队/下载中/已完成），见 pickClearableFdmErrors */
   async function reconcileFdmErrors(opts = {}) {
     if (!fdmAvailable()) return { ok: false, reason: 'no-api', cleared: 0, errors: 0, fids: [] };
     let r = null;
@@ -1027,11 +1064,37 @@
     const items = Array.isArray(r.items) ? r.items : [];
     if (!items.length) return { ok: true, cleared: 0, errors: 0, fids: [] };
 
-    const hit = matchFdmErrors(items, loadDlRecords(), { skip: opts.skip, scope: currentListScope() });
-    if (!hit.length) {
+    const recs = loadDlRecords();
+    const scope = currentListScope();
+    const rawHit = matchFdmErrors(items, recs, { skip: opts.skip, scope });
+    if (!rawHit.length) {
       log(`♻️ FDM 异常任务 ${items.length} 个，但当前下载记录里没有需要重下的匹配项`);
       return { ok: true, cleared: 0, errors: items.length, fids: [] };
     }
+
+    const now = Date.now();
+    const snap = opts.snapshot || freshListSnapshot();
+    const pendingKeys = await fdmPendingKeys();
+    const hit = [];
+    const held = { recent: [], pending: [], notInList: [] };
+    for (const h of rawHit) {
+      const ts = recordTs(recs[h.fid]);
+      if (ts > 0 && now - ts < ERR_CLEAR_MIN_AGE_MS) { held.recent.push(h); continue; }
+      if (fdmPendingHas(pendingKeys, h.item)) { held.pending.push(h); continue; }
+      if (snap && !snap.byFid.has(h.fid)) { held.notInList.push(h); continue; }
+      hit.push(h);
+    }
+    const heldMsg = [
+      held.recent.length ? `刚标记<10min ${held.recent.length}` : '',
+      held.pending.length ? `本地已下完 ${held.pending.length}` : '',
+      held.notInList.length ? `不在本目录 ${held.notInList.length}` : '',
+    ].filter(Boolean).join('，');
+    if (heldMsg) log(`♻️ 异常任务命中 ${rawHit.length} 条，先保留：${heldMsg}`);
+    if (!hit.length) {
+      return { ok: true, cleared: 0, errors: items.length, fids: [],
+               skipped: held.recent.length + held.pending.length + held.notInList.length };
+    }
+
     /* 关键：先按 FDM 当前状态剔除「已排队 / 下载中 / 已完成」的任务，
      * 它们对应的记录必须保留，否则会被重复触发下载。 */
     const plan = await pickClearableFdmErrors(hit, h => fdmHasNonErrorTask(h.item));
@@ -1045,9 +1108,9 @@
     const fids = plan.clear.map(h => h.fid);
     clearDlRecordsFids(fids, {
       reason: 'fdm-error',
-      info: `FDM 异常任务 ${items.length} 个，跳过已排队 ${plan.skip.length} 条`,
+      info: `FDM 异常任务 ${items.length} 个，命中 ${rawHit.length}，保留 ${heldMsg || '-'}，跳过已排队 ${plan.skip.length}`,
     });
-    log(`♻️ FDM 异常任务 ${items.length} 个，匹配到 ${hit.length} 条下载记录（跳过已排队 ${plan.skip.length} 条），` +
+    log(`♻️ FDM 异常任务 ${items.length} 个，匹配到 ${rawHit.length} 条下载记录（保留 ${heldMsg || '-'}，跳过已排队 ${plan.skip.length} 条），` +
         `已清理 ${fids.length} 条：` +
         plan.clear.slice(0, 8).map(h => h.name || h.fid.slice(0, 8)).join('、') + (plan.clear.length > 8 ? '…' : ''));
     refreshGray();
@@ -1058,18 +1121,46 @@
    * FDM 报 HttpError（典型：直链 412 过期）通常发生在页面"已经触发完、进入空闲"之后，
    * 没有任何东西会再跑一轮 autoDownloadWorkflow，于是永远不重下。
    * 这里定时查一次异常任务，清掉对应记录并定向重下。
-   * 防死循环：同一 fid 每页最多 3 次，且两次之间至少间隔 10 分钟。 */
-  const _errRetry = new Map();      /* fid -> { n, at } */
+   *
+   * 防抖/防循环（2026-11-28 加强）：
+   *   1) 刚标记 10 分钟内的记录**不允许**被异常任务反清 —— 点完下载立刻出现的失败，
+   *      多半是同一个任务的重试/旧结果，不能把刚写下的"已下载"又抹掉；
+   *   2) 重试账本落盘（GM_ERR_RETRY）：刷新/换标签页不再清零，同一 fid 最多重试 3 次；
+   *   3) 已在 /pending（本地确实下完并搬走）的文件永不清记录。 */
   const ERR_RETRY_MAX = 3;
   const ERR_RETRY_GAP_MS = 10 * 60 * 1000;
+  const ERR_CLEAR_MIN_AGE_MS = 10 * 60 * 1000;
+  const GM_ERR_RETRY = 'quark_err_retry';
   let _errWatchBusy = false;
 
-  function errRetryState(fid) { return _errRetry.get(fid) || { n: 0, at: 0 }; }
+  function errLedgerLoad() {
+    const m = gmGet(GM_ERR_RETRY, {}) || {};
+    const out = {};
+    const now = Date.now();
+    for (const [fid, v] of Object.entries(m)) {
+      if (!v || typeof v !== 'object') continue;
+      if (now - Number(v.at || 0) > 24 * 3600 * 1000) continue;   /* 24h 前的账不再算 */
+      out[fid] = { n: Number(v.n || 0), at: Number(v.at || 0) };
+    }
+    return out;
+  }
+  function errLedgerSet(fid, rec) {
+    const m = errLedgerLoad();
+    m[fid] = rec;
+    gmSet(GM_ERR_RETRY, m);
+  }
+  function errRetryState(fid) { return errLedgerLoad()[fid] || { n: 0, at: 0 }; }
   function errRetryCount(fid) { return errRetryState(fid).n; }
   function errRetryBlocked(fid) {
     const s = errRetryState(fid);
     if (s.n >= ERR_RETRY_MAX) return true;
     return s.n > 0 && (Date.now() - s.at) < ERR_RETRY_GAP_MS;
+  }
+  function errRetryReset(fid) {
+    const m = errLedgerLoad();
+    if (!(fid in m)) return;
+    delete m[fid];
+    gmSet(GM_ERR_RETRY, m);
   }
 
   async function fdmErrorWatchdog() {
@@ -1086,15 +1177,16 @@
     }
 
     const skip = new Set();
-    for (const [fid] of _errRetry) if (errRetryBlocked(fid)) skip.add(fid);
+    const ledger = errLedgerLoad();
+    for (const fid of Object.keys(ledger)) if (errRetryBlocked(fid)) skip.add(fid);
 
     _errWatchBusy = true;
     try {
-      const r = await reconcileFdmErrors({ skip });
+      const r = await reconcileFdmErrors({ skip, snapshot: freshListSnapshot() });
       if (!r.ok || !r.cleared) return r;
       const fids = (r.fids || []).filter(f => !errRetryBlocked(f));
       if (!fids.length) return Object.assign({}, r, { retried: 0 });
-      for (const f of fids) _errRetry.set(f, { n: errRetryCount(f) + 1, at: Date.now() });
+      for (const f of fids) errLedgerSet(f, { n: errRetryCount(f) + 1, at: Date.now() });
       const maxRound = Math.max.apply(null, fids.map(errRetryCount));
       log(`♻️ 看门狗：${fids.length} 个文件因 FDM 失败需重下（本页第 ${maxRound} 次）`);
       setStatus('重新下载失败的文件...', 'running');
@@ -1209,10 +1301,18 @@
       const files = snap.files;
       const fileByFid = snap.byFid;
       const targetFidsSet = Array.isArray(targetFids) && targetFids.length ? new Set(targetFids) : null;
-      /* 先修正历史失败：FDM 里处于 error 的任务对应记录清掉，让它们重新进入 pending */
-      if (fdmAvailable()) {
+      /* 直链里的 data-fid 偶尔缺失：按文件名回退，保证"点了下载就一定有记录" */
+      const fidByName = new Map();
+      for (const [fid, f] of fileByFid) {
+        if (f && f.name && !fidByName.has(f.name)) fidByName.set(f.name, fid);
+      }
+      const fidOfLink = (l) => (l && l.fid) || (l && l.filename ? fidByName.get(l.filename) : '') || '';
+      /* 先修正历史失败：FDM 里处于 error 的任务对应记录清掉，让它们重新进入 pending。
+       * 看门狗发起的定向重下（targetFids）已经做过一次修正，这里不再重复：
+       * 重复调用会在刚标记后又被清一次，正是"刚下完又变未下载"的来源。 */
+      if (fdmAvailable() && !targetFidsSet) {
         setStatus('检查 FDM 异常任务...', 'running');
-        const fix = await reconcileFdmErrors();
+        const fix = await reconcileFdmErrors({ snapshot: snap });
         if (!fix.ok) warn(`  跳过 FDM 异常任务检查（${fix.reason}）`);
         else if (fix.cleared) setProgress(`修正失败记录 ${fix.cleared} 条`);
       }
@@ -1287,9 +1387,10 @@
       for (let i = 0; i < links.length; i++) {
         await waitWhilePaused();
         const l = links[i];
-        if (l.fid && isFidDownloaded(l.fid)) {
+        const fid = fidOfLink(l);   /* data-fid 缺失时按文件名回退 */
+        if (fid && isFidDownloaded(fid)) {
           log(`  [${i + 1}/${links.length}] 跳过（已下载）: ${l.filename}`);
-          result.skippedFids.push(l.fid);
+          result.skippedFids.push(fid);
           done++;
           continue;
         }
@@ -1299,10 +1400,10 @@
           const ex = await fdmTaskState(l);
           if (ex.ok && ex.exists && ex.state !== 'error') {
             log(`  [${i + 1}/${links.length}] FDM 已有任务（${ex.state}${ex.match ? '/' + ex.match : ''}），跳过触发: ${l.filename}`);
-            if (l.fid) {
-              result.skippedFids.push(l.fid);
-              const src = fileByFid.get(l.fid);
-              markFidDownloaded(l.fid, {
+            if (fid) {
+              result.skippedFids.push(fid);
+              const src = fileByFid.get(fid);
+              markFidDownloaded(fid, {
                 name: l.filename, link: l.link,
                 sizeStr: src ? src.sizeStr : '',
                 iconSig: src ? src.iconSig : '',
@@ -1326,15 +1427,15 @@
           }
           log(`  [${i + 1}/${links.length}] 下载: ${l.filename}`);
           realClick(l.el);
-          if (l.fid) {
-            const src = fileByFid.get(l.fid);
-            markFidDownloaded(l.fid, {
+          if (fid) {
+            const src = fileByFid.get(fid);
+            markFidDownloaded(fid, {
               name: l.filename, link: l.link,
               sizeStr: src ? src.sizeStr : '',
               iconSig: src ? src.iconSig : '',
               mtime: src ? src.mtime : '',
             });
-            result.downloadedFids.push(l.fid);
+            result.downloadedFids.push(fid);
           }
           done++;
           refreshGray();
@@ -1829,6 +1930,14 @@
   /* 全量快照：同一目录、刚扫过且完整时复用，避免一次操作里反复滚整表 */
   let _listSnapshot = null;
   function invalidateListSnapshot() { _listSnapshot = null; }
+  /* 只返回"当前目录 + 完整 + 10 分钟内"的快照；过期快照不能用来判断文件是否还在列表 */
+  function freshListSnapshot(maxAgeMs = 10 * 60 * 1000) {
+    const s = _listSnapshot;
+    if (!s || !s.complete) return null;
+    if (s.scope !== currentListScope()) return null;
+    if (Date.now() - Number(s.at || 0) > maxAgeMs) return null;
+    return s;
+  }
 
   async function collectFullList(opts = {}) {
     const scope = currentListScope();
@@ -3462,14 +3571,17 @@
    * fdm-error=FDM 异常任务重下、manual-*=手动。 */
   function showClearAudit() {
     const list = (gmGet(GM_CLEAR_AUDIT, []) || []).slice();
-    if (!list.length) { alert('暂无清记录审计（还没有自动或手动清过记录）'); return; }
+    const recCount = Object.keys(loadDlRecords() || {}).length;
+    const ledger = Object.keys(errLedgerLoad()).length;
+    const head = `当前下载记录 ${recCount} 条；异常重试账本 ${ledger} 条；清记录审计 ${list.length} 次`;
+    if (!list.length) { alert(`${head}\n\n暂无清记录审计（还没有自动或手动清过记录）`); return; }
     const lines = list.slice(0, 20).map((e, i) => {
       const names = (e.names || []).slice(0, 4).join('、');
       return `${i + 1}. ${e.time || new Date(e.ts || 0).toLocaleString('sv-SE')} [${e.reason}] ${e.count} 条`
         + `\n   ${names}${(e.names || []).length > 4 ? '…' : ''}`
         + `\n   目录：${e.scope || '-'}${e.info ? `　${e.info}` : ''}`;
     });
-    alert(`最近清记录审计（共 ${list.length} 次，显示前 ${Math.min(20, list.length)} 次）：\n\n` + lines.join('\n\n'));
+    alert(`${head}\n\n最近清记录（显示前 ${Math.min(20, list.length)} 次）：\n\n` + lines.join('\n\n'));
   }
 
   /* 捕获阶段：修复 .listener-link-api 的 filename=+ */
@@ -3524,7 +3636,7 @@
       setProgressLabel('已下载');
       installListPageActions();
       setStatus(isPaused() ? '已暂停' : '待机（个人页）', isPaused() ? 'running' : '');
-      log(`平台层就绪（个人页${isPaused() ? '，暂停中' : ''}）v6.4.2`);
+      log(`平台层就绪（个人页${isPaused() ? '，暂停中' : ''}）v6.4.9`);
       runPersonalController();
       /* 后台补删：FDM 完成时机不受页面控制（可能在关页后、或下次打开时才完成），
        * 所以靠定时轮询把已完成的云端副本删掉，全程不阻塞界面 */
@@ -3535,9 +3647,9 @@
       setTimeout(() => { fdmErrorWatchdog().catch(() => {}); }, 15000);
       setInterval(() => { fdmErrorWatchdog().catch(() => {}); }, FDM_ERR_POLL_MS);
     } else if (isSharePage()) {
-      log('平台层就绪（分享页，等待桥接 mountPanel）v6.4.2');
+      log('平台层就绪（分享页，等待桥接 mountPanel）v6.4.9');
     } else {
-      log('平台层就绪（其他页）v6.4.2');
+      log('平台层就绪（其他页）v6.4.9');
     }
     startGrayPolling();
   })();

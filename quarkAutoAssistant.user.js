@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         QuarkAutoAssistant
 // @namespace    quark-auto-save
-// @version      6.4.7
-// @description  夸克网盘平台层：个人页清理（等列表就绪 → 滚动全量统计 → 删过期文件 → 逐条复核后清记录）→ unsafeWindow 挂起门 → 恢复后全量下载 → acg 唤起时走完下载即关页（不等 FDM）；FDM 完成后的云端删除走后台异步轮询。按 quarkStatus 快照归纳的列表状态机（loading/empty/bottom/middle）驱动扫描与就绪判断，持续 loading 有上限，扫描未确认自动重试一轮；含 FDM 本地桥（127.0.0.1:8732）、UI、DOM 工具、暂停控制（转存逻辑交给桥接脚本）
+// @version      6.4.8
+// @description  夸克网盘平台层：个人页清理（等列表就绪 → 滚动全量统计 → 删过期文件 → 逐条复核后清记录）→ unsafeWindow 挂起门 → 恢复后全量下载 → acg 唤起时走完下载即关页（不等 FDM）；FDM 完成后的云端删除走后台异步轮询。清记录有三道保险（删除结果可信才清、连续两轮确认缺失才清、全程审计留痕）；含 FDM 本地桥（127.0.0.1:8732）、UI、DOM 工具、暂停控制（转存逻辑交给桥接脚本）
 // @match        https://pan.quark.cn/*
 // @downloadURL https://github.com/WayneFerdon/acg.ripImprove/raw/refs/heads/main/quarkAutoAssistant.user.js
 // @updateURL https://github.com/WayneFerdon/acg.ripImprove/raw/refs/heads/main/quarkAutoAssistant.user.js
@@ -43,6 +43,13 @@
    * 不立刻 ack（怕误删），先记账，满 7 天且列表确认干净后才 ack 掉，避免永远挂着。 */
   const GM_FDM_UNMATCHED = 'quark_fdm_unmatched';
   const FDM_UNMATCHED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  /* 清记录的三道保险：
+   *   GM_DL_MISSING   "文件已不在列表"必须连续两轮（间隔 ≥ 10 分钟）都确认才清，
+   *                   单轮扫描漏行 / 假空目录不会造成误清；
+   *   GM_CLEAR_AUDIT  每次清记录留痕（原因、fid、文件名、目录），出事可倒查。 */
+  const GM_DL_MISSING = 'quark_dl_missing';
+  const GM_CLEAR_AUDIT = 'quark_clear_audit';
+  const MISSING_MIN_GAP_MS = 10 * 60 * 1000;
 
   const log = (...a) => console.log(PREFIX, ...a);
   const warn = (...a) => console.warn(PREFIX, ...a);
@@ -568,16 +575,55 @@
     return n;
   }
 
-  function clearDlRecordsFids(fids) {
+  /* 每次清记录都留痕：谁清的、哪些 fid、文件名、所在目录。
+   * 误清时可以从 GM 存储 `quark_clear_audit` 里直接看到触发来源。 */
+  function auditRecordClear(reason, fids, names, meta = {}) {
+    if (!fids || !fids.length) return;
+    try {
+      const list = gmGet(GM_CLEAR_AUDIT, []) || [];
+      list.unshift({
+        ts: Date.now(),
+        time: new Date().toLocaleString('sv-SE'),
+        reason: String(reason || 'unknown'),
+        count: fids.length,
+        fids: fids.slice(0, 50),
+        names: (names || []).slice(0, 50),
+        scope: currentListScope(),
+        info: String(meta.info || ''),
+      });
+      gmSet(GM_CLEAR_AUDIT, list.slice(0, 60));
+    } catch (e) { warn('清记录审计写入失败', e); }
+    log(`🗒 清记录审计 [${reason}] ${fids.length} 条` +
+        (names && names.length ? `：${names.slice(0, 5).join('、')}${names.length > 5 ? '…' : ''}` : '') +
+        (meta.info ? `（${meta.info}）` : ''));
+  }
+
+  function clearDlRecordsFids(fids, meta = {}) {
     if (!fids || !fids.length) return 0;
     const recs = loadDlRecords();
     let n = 0;
-    for (const fid of fids) { if (recs[fid]) { delete recs[fid]; n++; } }
+    const removed = [], names = [];
+    for (const fid of fids) {
+      if (!recs[fid]) continue;
+      const r = recs[fid];
+      names.push(String((r && r.name) || fid));
+      removed.push(fid);
+      delete recs[fid];
+      n++;
+    }
     saveDlRecords(recs);
+    if (n) auditRecordClear(meta.reason || 'unknown', removed, names, meta);
     return n;
   }
 
-  function clearAllDlRecords() { saveDlRecords({}); }
+  function clearAllDlRecords() {
+    try {
+      const recs = loadDlRecords();
+      const fids = Object.keys(recs);
+      auditRecordClear('manual-all', fids, fids.map(f => (recs[f] && recs[f].name) || f), {});
+    } catch {}
+    saveDlRecords({});
+  }
 
 
  /* ===== 个人页置灰 + 进度 ===== */
@@ -883,12 +929,15 @@
    *   4) opts.skip 里的 fid 直接忽略（重试次数已用尽） */
   function matchFdmErrors(items, recs, opts = {}) {
     const byPath = new Map();
-    const byName = new Map();
+    const byName = new Map();   /* name → items[]：同名多个错误任务时不做按名匹配 */
     for (const it of items) {
       if (!it) continue;
       if (it.path) byPath.set(it.path, it);
       const nm = fdmErrNameOf(it);
-      if (nm) byName.set(nm, it);
+      if (nm) {
+        if (!byName.has(nm)) byName.set(nm, []);
+        byName.get(nm).push(it);
+      }
     }
     const skip = opts.skip instanceof Set ? opts.skip : null;
     const scope = String(opts.scope || '');
@@ -899,19 +948,33 @@
       const p = urlPathOf(rec.link || '');
       const nm = String(rec.name || '').trim();
       let it = null;
-      if (p) it = byPath.get(p) || null;
+      let how = '';
+      if (p) { it = byPath.get(p) || null; if (it) how = 'path'; }
       if (!it && nm) {
-        /* 按名兜底只在本目录内成立：别的目录的同名文件不能拿来清 */
+        /* 按名兜底只在本目录内成立：别的目录的同名文件不能拿来清。
+         * 同名错误任务不唯一时也不猜（无法确定失败的是哪一个文件）。 */
         const sameScope = !scope || String(rec.scope || '') === scope;
-        if (sameScope) it = byName.get(nm) || null;
+        if (sameScope) {
+          const arr = byName.get(nm);
+          if (arr && arr.length === 1) { it = arr[0]; how = 'name'; }
+        }
       }
       if (!it) continue;
       const recTs = recordTs(rec);
       const failTs = Number(it.lastResultTime || 0) * 1000;
       if (recTs > 0 && failTs > 0 && failTs < recTs) continue;   /* 遗留的旧失败 */
-      hit.push({ fid, item: it, name: nm || fdmErrNameOf(it) });
+      hit.push({ fid, item: it, name: nm || fdmErrNameOf(it), how });
     }
-    return hit;
+    /* 多条记录按名命中同一个错误任务 = 无法确定是哪一条：整组跳过
+     * （典型场景：同目录下同名文件有多条记录，或记录重复）。
+     * path 命中是精确匹配，不受此限。 */
+    const nameHitCount = new Map();
+    for (const h of hit) {
+      if (h.how !== 'name') continue;
+      const k = h.item;
+      nameHitCount.set(k, (nameHitCount.get(k) || 0) + 1);
+    }
+    return hit.filter(h => h.how !== 'name' || nameHitCount.get(h.item) === 1);
   }
 
   /* 清理前二次确认：同一个文件可能同时留着「旧的错误任务」和「新的已排队任务」。
@@ -922,7 +985,9 @@
     if (!fdmAvailable() || !item) return false;
     const urls = item.url ? [String(item.url)] : [];
     const name = fdmErrNameOf(item);
-    if (!urls.length && !name) return false;
+    /* 桥的 /queued 在 urls 为空时直接返回 exists=false（名字匹配走不到），
+     * 这种条目无法可靠确认；保守当作「可能已有任务」跳过清理，宁可不重下也不误清。 */
+    if (!urls.length) return !!name;
     try {
       const r = await fdmRequest('/queued', {
         method: 'POST',
@@ -978,7 +1043,10 @@
       return { ok: true, cleared: 0, errors: items.length, fids: [], skipped: plan.skip.length };
     }
     const fids = plan.clear.map(h => h.fid);
-    clearDlRecordsFids(fids);
+    clearDlRecordsFids(fids, {
+      reason: 'fdm-error',
+      info: `FDM 异常任务 ${items.length} 个，跳过已排队 ${plan.skip.length} 条`,
+    });
     log(`♻️ FDM 异常任务 ${items.length} 个，匹配到 ${hit.length} 条下载记录（跳过已排队 ${plan.skip.length} 条），` +
         `已清理 ${fids.length} 条：` +
         plan.clear.slice(0, 8).map(h => h.name || h.fid.slice(0, 8)).join('、') + (plan.clear.length > 8 ? '…' : ''));
@@ -2301,8 +2369,11 @@
     return out;
   }
 
-  /* 待删条目 → 下载记录里的 fid：先按签名链接精确比，再按 filename=/文件名 兜底 */
-  function fdmMatchRecord(recs, item) {
+  /* 待删条目 → 下载记录里的 fid：先按签名链接精确比，再按文件名兜底。
+   * 按名兜底必须限定在当前目录：不同目录（甚至同一目录的不同季）可能同名，
+   * 拿别的目录的记录去删当前列表的文件，会把"还在下载/还没下载"的那份清掉。
+   * 同名候选不唯一时宁可返回 null（交给认领/残留跟踪），也不猜。 */
+  function fdmMatchRecord(recs, item, scope) {
     const url = String(item.url || '').trim();
     if (url) {
       for (const fid of Object.keys(recs)) {
@@ -2318,14 +2389,25 @@
     if (item.name) names.add(String(item.name).trim());
     const keys = new Set([...names].map(fdmStripDupSuffix).filter(Boolean));
     if (!keys.size) return null;
+    const hitFids = [];
     for (const fid of Object.keys(recs)) {
       const r = recs[fid];
       if (!r || !r.name) continue;
-      if (keys.has(String(r.name).trim()) || keys.has(fdmStripDupSuffix(r.name))) {
-        return { fid, how: 'name' };
-      }
+      if (keys.has(String(r.name).trim()) || keys.has(fdmStripDupSuffix(r.name))) hitFids.push(fid);
     }
-    return null;
+    if (!hitFids.length) return null;
+    const sc = String(scope || '');
+    if (sc) {
+      const same = hitFids.filter(f => String((recs[f] && recs[f].scope) || '') === sc);
+      if (same.length === 1) return { fid: same[0], how: 'name' };
+      if (same.length > 1) return null;
+      /* 当前目录没有同名记录：只有全表唯一一条、且它没有目录标记（老记录）才接受 */
+      if (hitFids.length === 1 && !String((recs[hitFids[0]] && recs[hitFids[0]].scope) || '')) {
+        return { fid: hitFids[0], how: 'name' };
+      }
+      return null;
+    }
+    return hitFids.length === 1 ? { fid: hitFids[0], how: 'name' } : null;
   }
 
   let _fdmBusy = false;
@@ -2437,7 +2519,7 @@
       const plan = [];
       let unmatched = [];
       for (const it of items) {
-        const m = fdmMatchRecord(recs, it);
+        const m = fdmMatchRecord(recs, it, currentListScope());
         if (m) plan.push({ fid: m.fid, how: m.how, item: it });
         else unmatched.push(it);
       }
@@ -2479,11 +2561,26 @@
       const del = await deleteFilesByFids(plan.map(p => p.fid), { tag });
       const picked = new Set(del.pickedFids || []);
       const still = new Set(del.still || []);
-      const gone = plan.filter(p => picked.has(p.fid) && !still.has(p.fid));
+      /* 只有「删除流程完整跑完 + 删除后全量复核可信」时，still 才代表真实剩余集合：
+       *   deleted / partial  → 复核扫描 complete，still 可信
+       *   paused / unverified / delete-button-missing / confirm-missing / selection-* / no-table
+       *                      → still 只是空数组或本轮失败项，用它推导 gone 会把
+       *                        「没删成的文件」当成「已删除」清掉记录并 ack，
+       *                        于是云端文件留着、记录没了、下一轮还会重复下载。 */
+      const delTrusted = del.result === 'deleted' || del.result === 'partial';
+      const gone = delTrusted
+        ? plan.filter(p => picked.has(p.fid) && !still.has(p.fid))
+        : [];
+      if (!delTrusted && picked.size) {
+        warn(`☁️ [${tag}] 删除结果不可信（${del.result}）：本轮保留 ${picked.size} 条记录、不 ack，下一轮重试`);
+      }
 
       let acked = 0;
       if (gone.length) {
-        clearDlRecordsFids(gone.map(p => p.fid));
+        clearDlRecordsFids(gone.map(p => p.fid), {
+          reason: 'fdm-deleted',
+          info: `${tag} 云端删除确认 ${gone.length}/${plan.length}`,
+        });
         refreshGray();
         try {
           const a = await fdmRequest('/ack', { method: 'POST', data: { urls: gone.map(p => p.item.url) } });
@@ -2628,9 +2725,14 @@
    * byFid 由调用方用"已确认到底"的全量扫描给出（scanTrust）。
    * 不能再对每个候选 scrollRowIntoView 判存在：长列表 + 后台节流下 8s 滚不到，
    * 会把仍然存在的文件误判成"已删除"从而清掉记录——这正是误删的来源。
-   * 这里只做 1 条抽样反证：抽样若找到了，说明这次扫描不可信，整批保留。 */
+   *
+   * 两道保险（2026-11-28 加）：
+   *   1) 二次确认：同一条记录必须**连续两轮**（间隔 ≥ MISSING_MIN_GAP_MS）都被判"不在列表"
+   *      才清。虚拟滚动/后台节流导致的单轮漏行、切目录瞬间的假空目录，
+   *      最多让记录多留一轮，不会直接把整批记录清掉。
+   *   2) 抽样反证：本轮待清的记录里随便挑一条滚过去，找到就整批保留。 */
   async function clearRecordsMissingFromList(byFid, scope, opts = {}) {
-    const out = { removed: [], kept: 0, noScope: 0, unverified: 0, names: [] };
+    const out = { removed: [], kept: 0, noScope: 0, unverified: 0, pendingVerify: 0, names: [] };
     if (!scope) return out;
     const recs = loadDlRecords();
     const candidates = [];
@@ -2646,26 +2748,61 @@
     if (!candidates.length) return out;
     if (isPaused()) { out.unverified = candidates.length; return out; }
 
+    /* ---- 二次确认：登记本轮缺失，只有上一轮也缺失且间隔够久才清 ---- */
+    const now = Date.now();
+    const store = gmGet(GM_DL_MISSING, {}) || {};
+    /* 只重建当前目录的登记：其它目录的条目原样保留（否则来回切目录永远攒不够两轮） */
+    const nextStore = {};
+    for (const [fid, st] of Object.entries(store)) {
+      if (!st || typeof st !== 'object') continue;
+      if (now - Number(st.first || 0) > 30 * 24 * 3600 * 1000) continue;   /* 过期登记丢弃 */
+      if (String(st.scope || '') === scope) continue;
+      nextStore[fid] = st;
+    }
+    const confirmed = [], fresh = [];
+    for (const fid of candidates) {
+      const prev = store[fid];
+      const sameDir = prev && String(prev.scope || '') === scope;
+      if (sameDir && now - Number(prev.first || 0) >= MISSING_MIN_GAP_MS) confirmed.push(fid);
+      else fresh.push(fid);
+      nextStore[fid] = sameDir ? prev : { first: now, scope };
+    }
+    /* 文件回来了 / 换了目录 / 记录已清：对应的缺失标记一起清掉 */
+    const keepKeys = Object.keys(nextStore);
+    if (keepKeys.length > 800) for (const k of keepKeys.slice(0, keepKeys.length - 800)) delete nextStore[k];
+    gmSet(GM_DL_MISSING, nextStore);
+    if (fresh.length) {
+      out.pendingVerify = fresh.length;
+      log(`  记录清理：${fresh.length} 条本轮首次确认不在列表，先保留；下一轮（≥${Math.round(MISSING_MIN_GAP_MS / 60000)} 分钟）复核仍缺失才清`);
+    }
+    if (!confirmed.length) return out;
+
     /* 抽样复核（只用于"发现反例"）：找到任何一条就整批不清 */
-    const sample = candidates[0];
+    const sample = confirmed[0];
     const row = await scrollRowIntoView(sample, {
       maxMs: Number(opts.verifyMs) > 0 ? Number(opts.verifyMs) : 15000,
     });
     if (row) {
-      out.kept += candidates.length;
+      out.kept += confirmed.length;
       warn(`  抽样复核：记录 ${String(sample).slice(0, 8)}「${(recs[sample] && recs[sample].name) || ''}」仍在列表，本轮不清任何记录`);
       return out;
     }
     if (isLoadingAnimPresent()) {
-      out.unverified += candidates.length;
+      out.unverified += confirmed.length;
       warn('  抽样复核期间列表在刷新，本轮不清任何记录');
       return out;
     }
 
-    const dead = candidates.slice();
-    clearDlRecordsFids(dead);
+    const dead = confirmed.slice();
+    const names = dead.map(fid => (recs[fid] && recs[fid].name) || fid);
+    clearDlRecordsFids(dead, {
+      reason: 'not-in-list',
+      info: `${scope} 连续两轮确认缺失`,
+    });
+    for (const fid of dead) delete nextStore[fid];
+    gmSet(GM_DL_MISSING, nextStore);
     out.removed = dead;
-    out.names = dead.map(fid => (recs[fid] && recs[fid].name) || fid);
+    out.names = names;
     return out;
   }
 
@@ -2892,7 +3029,7 @@
     const ms = Date.now() - t0;
     log(`★ [${tag}] 清理完成：FDM 确认 ${fdmDeleted}（${fdmState}），过期文件 ${expired.length + expiredSkipped}（删掉 ${del.deleted}` +
         `${expiredSkipped ? ` / 非转存目录跳过 ${expiredSkipped}` : ''}）` +
-        `，清记录 ${cleared.removed.length}（保留 ${cleared.kept}，待复核 ${cleared.unverified}）` +
+        `，清记录 ${cleared.removed.length}（保留 ${cleared.kept}，待二次确认 ${cleared.pendingVerify || 0}，待复核 ${cleared.unverified}）` +
         `，文件 ${scan.count} / 数据行 ${scan.allCount}，耗时 ${ms}ms`);
     refreshGray();
     return {
@@ -2902,6 +3039,7 @@
       fdmDeleted, fdmState,
       records: cleared.removed.length, recordNames: cleared.names,
       kept: cleared.kept, unverified: cleared.unverified,
+      pendingVerify: cleared.pendingVerify || 0,
       noScope: cleared.noScope, ms,
     };
   }
@@ -3206,7 +3344,7 @@
         return;
       }
       if (!confirm(`清除勾选的 ${hitIds.length} 条下载记录？`)) { setStatus('待机（个人页）'); setProgress('-'); return; }
-      clearDlRecordsFids(hitIds);
+      clearDlRecordsFids(hitIds, { reason: 'manual-selected' });
       alert(`已清除 ${hitIds.length} 条（勾选）`);
       refreshGray();
       setStatus('待机（个人页）');
@@ -3230,7 +3368,7 @@
     if (!confirm(`未勾选文件，清除本页 ${hit} 条下载记录（全量 ${ids.length} 个文件）？`)) {
       setStatus('待机（个人页）'); setProgress('-'); return;
     }
-    clearDlRecordsFids(ids);
+    clearDlRecordsFids(ids, { reason: 'manual-page' });
     alert(`已清除 ${hit} 条（本页）`);
     refreshGray();
     setStatus('待机（个人页）');

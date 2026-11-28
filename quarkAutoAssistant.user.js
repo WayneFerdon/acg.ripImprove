@@ -3413,6 +3413,7 @@
                 + (r.fileDeleteSkipped ? `\n（本目录只清理残留记录，不自动删除文件）` : '')
                 + (r.still && r.still.length ? `\n删除后仍在：${r.still.join('、')}` : '')
                 + `\n清理记录：${r.records}`
+                + (r.pendingVerify ? `（另有 ${r.pendingVerify} 条首次确认缺失，下一轮复核仍缺失才清）` : '')
                 + (r.recordNames && r.recordNames.length ? `\n${r.recordNames.slice(0, 10).join('、')}` : '')
                 + `\n列表：${r.rows} 个文件 / ${r.allRows} 个数据行`);
         } else {
@@ -3448,6 +3449,27 @@
       title: '滚动统计全量列表后，清除本页/全部下载记录（只删记录，不删文件）',
       onclick: () => clearDlRecordsFlow(),
     });
+    addBuiltinAction({
+      label: '🗒 清记录审计',
+      color: '#595959',
+      title: '查看最近 60 次自动/手动清除下载记录的原因与文件名（排查误清）',
+      onclick: () => showClearAudit(),
+    });
+  }
+
+  /* 清记录审计查看器：最近 60 次清记录的原因 / 文件名 / 目录 / 时间。
+   * 误清时先看这里：fdm-deleted=云端删除确认后清、not-in-list=连续两轮不在列表、
+   * fdm-error=FDM 异常任务重下、manual-*=手动。 */
+  function showClearAudit() {
+    const list = (gmGet(GM_CLEAR_AUDIT, []) || []).slice();
+    if (!list.length) { alert('暂无清记录审计（还没有自动或手动清过记录）'); return; }
+    const lines = list.slice(0, 20).map((e, i) => {
+      const names = (e.names || []).slice(0, 4).join('、');
+      return `${i + 1}. ${e.time || new Date(e.ts || 0).toLocaleString('sv-SE')} [${e.reason}] ${e.count} 条`
+        + `\n   ${names}${(e.names || []).length > 4 ? '…' : ''}`
+        + `\n   目录：${e.scope || '-'}${e.info ? `　${e.info}` : ''}`;
+    });
+    alert(`最近清记录审计（共 ${list.length} 次，显示前 ${Math.min(20, list.length)} 次）：\n\n` + lines.join('\n\n'));
   }
 
   /* 捕获阶段：修复 .listener-link-api 的 filename=+ */

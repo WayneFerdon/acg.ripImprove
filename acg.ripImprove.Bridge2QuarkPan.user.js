@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name acg.ripImprove.Bridge2QuarkPan
 // @namespace http://tampermonkey.net/
-// @version 3.24.0
+// @version 3.25.0
 // @description acg.rip 桥接：夸克转存业务编排（全表一次滚动 + 内存缓存；单行定位优先可见区 + 估计位置；表头状态快速返回；记录不按时间过期，过期只依据 acg.rip 清单；转存刷新后按 acg 最终名称改名 acg名称+原始文件名；跨标签页即时触发；多个子任务并行转存（同时打开全部分享页；任务/结果按 shareId 独立存键避免并发覆盖）；子任务前等待夸克助手 unsafeWindow 挂起门（清理完成才动子任务）；子任务/刷新/改名确认后放行挂起门，自动下载与关页交给夸克助手；改名时记录曾用名；匹配按最新名→曾用名→[bgm]兜底；全量重转时写入诊断 Debug；扫描不完整时中止转存；后台标签页加大步进与超时；关键等待严格化：超时≠成功；CD 状态按 shareId 去重；面板只显示统一的“待处理”（有下一集且该集未处理）；没有下一集时清掉 CD 且不再显示，悬停可看有下一集/已处理/冷却条目与下次尝试时间；转存记录以 shareId 为 key（不带 URL 前缀）且不再冗余 names/shareId 字段；链接规则行按“播出时间+资源偏移”到点才触发；记录列显示夸克已转存文件名，纯数字文件名或规则里的 ?match= 正则自动推进下集；页面常开时 5 分钟心跳，资源时间/CD 到期自动检查并同步表格）
 // @match *://acg.rip/*
 // @match https://pan.quark.cn/*
@@ -41,27 +41,26 @@
   const GM_COMM_INDEX = 'acgrip_bridge_comm_index';
   const BUSY_KEY = 'acgrip_bridge_busy';
   const GM_FULL_RESAVE_DEBUG = 'acgrip_quark_full_resave_debug';
-
-  const TASK_TTL = 3 * 60 * 1000;
-  const TAB_RESULT_TIMEOUT = 90 * 1000;
+  const _1s = 1000, _1m = 60 * _1s, _1h = 60 * _1m, _1d = 24 * _1h, _1w = 7 * _1d;
+  const TASK_TTL = 3 * _1m;
+  const TAB_RESULT_TIMEOUT = 90 * _1s;
   /* 并行转存：0 = 同时打开全部（默认）；改成 2/3/4 可限制同时打开的分享页数量 */
   const PARALLEL_SAVE_LIMIT = 0;
-  const PARALLEL_GRACE_MS = 60 * 1000;      /* 并行总超时 = 单页超时 + 宽限 */
+  const PARALLEL_GRACE_MS = _1m;      /* 并行总超时 = 单页超时 + 宽限 */
   const RESULT_STALE_MS = TAB_RESULT_TIMEOUT + PARALLEL_GRACE_MS;
 
-  const BASE_CD = 30 * 60 * 1000;
-  const MAX_CD = 7 * 24 * 60 * 60 * 1000;
-  const AUTO_TTL = 5 * 60 * 1000;
+  const BASE_CD = 30 * _1m;
+  const MAX_CD = _1w;
+  const AUTO_TTL = 5 * _1m;
 
   const FULL_RESAVE_DEBUG_MAX = 10;
   /* 关页延时已移交 QuarkAutoAssistant（CLOSE_DELAY_MS），桥接不再关页 */
-  const OBSOLETE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const OBSOLETE_TTL_MS = _1w;
   const MIN_QA_VERSION = [6, 0, 0];
   const GATE_KEY = '__acgripQuarkGate';
   const ACG_FLAG_KEY = 'acgrip_acg_invoked';
-  const GATE_WAIT_MS = 4 * 60 * 1000;
+  const GATE_WAIT_MS = 4 * _1m;
 
-  const _1s = 1000;
   const log = (...a) => console.log('[桥接]', ...a);
   const warn = (...a) => console.warn('[桥接]', ...a);
 
@@ -107,13 +106,13 @@
   /* allowZero=true 时，ms<=0 也会 setTimeout(0) 真正让出一次事件循环。
    * 默认（false）仍是"<=0 立即返回"，保持旧调用点语义不变。
    * 轮询必须走这条路：宏任务让出控制权，不会像微任务忙等那样卡死页面。 */
-  async function sleep(ms, isForBattle, allowZero = false) {
+  async function sleep(ms, subsecond, allowZero = false) {
     const n = Number(ms) || 0;
     if (n <= 0) {
       if (!allowZero) return;
       return new Promise((resolve) => setTimeout(resolve, 0));
     }
-    if (!isForBattle || n >= _1s) {
+    if (!subsecond || n >= _1s) {
       return new Promise((resolve) => setTimeout(resolve, n));
     }
     return _getTimerWorker()(Math.max(n, 50));
@@ -320,7 +319,7 @@
     if (_pruneByTTL(results, TAB_RESULT_TIMEOUT)) gmSet(GM_RESULTS, results);
     /* 独立键的旧数据：按索引回收（索引是尽力而为，写丢了最多残留一个小键） */
     const idx = gmGet(GM_COMM_INDEX, {}) || {};
-    const keep = Math.max(TASK_TTL, RESULT_STALE_MS) + 3600000;
+    const keep = Math.max(TASK_TTL, RESULT_STALE_MS) + _1h;
     let changed = false;
     for (const sid of Object.keys(idx)) {
       if (now - (idx[sid] || 0) <= keep) continue;
@@ -546,7 +545,7 @@
     const hh = Number(t.slice(1, 3));
     const mm = Number(t.slice(3, 5));
     if (!(d >= 0 && d <= 9) || !(hh >= 0 && hh <= 23) || !(mm >= 0 && mm <= 59)) return null;
-    return { d, hh, mm, ms: ((d * 24 + hh) * 60 + mm) * 60000 };
+    return { d, hh, mm, ms: ((d * 24 + hh) * 60 + mm) * _1m };
   }
 
   /* 规则列是链接（分享页）还是纯规则（正则/文本） */
@@ -1227,7 +1226,7 @@
 
   /* ===== 全表缓存 ===== */
   let _allFilesCache = null;
-  const ALL_FILES_CACHE_TTL = 60 * 1000;
+  const ALL_FILES_CACHE_TTL = _1m;
   function setAllFilesCache(key, files) { _allFilesCache = { key, files, ts: Date.now() }; }
   function getAllFilesCache(key) {
     if (!_allFilesCache) return null;
@@ -1288,7 +1287,7 @@
    * 进子文件夹后数字不变，因此它只能当"上界"，不能用来判当前目录是否扫全。
    * 真正的判据是：滚动扫描是否走到了底、且没有超时（见 scanAllRowsByScroll 记录）。 */
   let _lastScan = null;
-  function isLastScanComplete(maxAgeMs = 180000) {
+  function isLastScanComplete(maxAgeMs = 3 * _1h) {
     if (!_lastScan) return false;
     if (Date.now() - _lastScan.at > maxAgeMs) return false;
     /* 只认 UI 证据（已渲染到底部灰框），不再看"有没有超时" */
@@ -1327,13 +1326,13 @@
     const key = opts.key || null;
 
     const isHidden = !!doc.hidden;
-    const maxMsBase = opts.maxMs || 40000;
+    const maxMsBase = opts.maxMs || 40 * _1s;
     const maxMs = isHidden ? maxMsBase * 3 : maxMsBase;
     const sleepStep = isHidden ? 300 : 100;
     const sleepSmall = isHidden ? 250 : 150;
     const sleepFinal = isHidden ? 400 : 200;
     const sleepRestore = isHidden ? 250 : 120;
-    const loadingMoreWait = isHidden ? 4500 : 1500;
+    const loadingMoreWait = (isHidden ? 4.5 : 1.5) * _1s;
     const loadingMoreCheck = isHidden ? 150 : 60;
 
     if (isHidden) warn(` ⚠️ 检测到后台标签页，扫描步进加大（sleep=${sleepStep}ms, maxMs=${maxMs}ms）`);
@@ -1359,7 +1358,7 @@
 
     if (isShareTableLoading(doc)) {
       log(` ⏳ 检测到表格仍在初始化加载，等待...`);
-      await until(() => !isShareTableLoading(doc), 150, 15000);
+      await until(() => !isShareTableLoading(doc), 150, 15 * _1s);
     }
 
     const body = getTableBody(doc);
@@ -1513,7 +1512,7 @@
     const bodyH = body.clientHeight;
     const totalH = body.scrollHeight;
     const step = Math.max(150, bodyH - 80);
-    const maxMs = opts.maxMs || 6000;
+    const maxMs = opts.maxMs || 6 * _1s;
     const t0 = Date.now();
     const key = opts.cacheKey || null;
     let estTop = null;
@@ -1861,7 +1860,7 @@
     }
     return null;
   }
-  async function clickConfirmInDialog(qa, doc = document, timeout = 6000) {
+  async function clickConfirmInDialog(qa, doc = document, timeout = 6 * _1s) {
     const scope = findSaveDialog(doc) || findVisibleModal(doc) || doc;
     const texts = ['保存到此处', '确定保存', '确认保存', '确定', '确认'];
     const ok = await until(() => {
@@ -1918,7 +1917,7 @@
     if (k === 'space' || k === 'over_limit' || k === 'fail') return k;
     return null;
   }
-  async function waitResult(qa, doc = document, timeout = 8000) {
+  async function waitResult(qa, doc = document, timeout = 8 * _1s) {
     const r = await untilMaybe(() => {
       let text = '';
       try {
@@ -1935,7 +1934,7 @@
     log('[桥接] waitResult 判定:', r || 'unknown');
     return r || 'unknown';
   }
-  async function waitAllModalsGone(qa, doc, timeout = 2000) {
+  async function waitAllModalsGone(qa, doc, timeout = 2 * _1s) {
     const anyVisible = () => {
       const sel = '.ant-modal-wrap, .ant-modal-mask, .swal2-container, .save-share-file-success-modal';
       for (const el of doc.querySelectorAll(sel)) {
@@ -1953,13 +1952,13 @@
     for (let i = 0; i < 4; i++) {
       if (!isSuccessModalPresent(doc)) break;
       try { closeDialog(qa, doc); } catch {}
-      const gone = await untilMaybe(() => !isSuccessModalPresent(doc), 1200);
+      const gone = await untilMaybe(() => !isSuccessModalPresent(doc), _1s * 2);
       if (gone) break;
       const m = doc.querySelector('.save-share-file-success-modal');
       try { m && m.parentNode && m.parentNode.removeChild(m); } catch {}
       await sleep(150, true);
     }
-    await waitAllModalsGone(qa, doc, 3000);
+    await waitAllModalsGone(qa, doc, 3 * _1s);
     await sleep(150, true);
     log(' → 等保存按钮就绪');
     const ready = await waitSaveButtonReady(qa, doc);
@@ -1978,7 +1977,7 @@
       const dlg = findSaveDialog(doc);
       if (dlg) return { type: 'dialog' };
       return null;
-    }, 12000);
+    }, 12 * _1s);
     if (!outcome) { warn(' ⚠️ 12s 内无任何结果信号'); return 'unknown'; }
     if (outcome.type === 'success') {
       /* "保存成功"弹窗可能先于真实结果出现（实测存在"保存成功弹窗 + 容量不足收银台"并存的状态），
@@ -1986,7 +1985,7 @@
       const late = await untilMaybe(() => {
         const k = detectResultQuick(doc);
         return k ? k : null;
-      }, 1200);
+      }, _1s * 2);
       if (late) {
         warn(` ⚠️ 成功弹窗后又出现失败信号：${late}，按失败处理`);
         try { closeDialog(qa, doc); } catch {}
@@ -2004,7 +2003,7 @@
     log(' → 保存对话框已出现');
     const clicked = await clickConfirmInDialog(qa, doc);
     if (!clicked) warn(' ⚠️ 未点到确认按钮');
-    const result = await waitResult(qa, doc, 8000);
+    const result = await waitResult(qa, doc, 8 * _1s);
     try { closeDialog(qa, doc); } catch {}
     return result;
   }
@@ -2139,11 +2138,11 @@
   async function resetSelectionToRow(qa, file, doc = document) {
     if (!file || !file.fid) return { ok: false, reason: 'no-fid' };
     for (let attempt = 0; attempt < 3; attempt++) {
-      await until(() => !isShareTableLoading(doc), 150, 5000);
+      await until(() => !isShareTableLoading(doc), 150, 5 * _1s);
       const cleared = await clearAllViaHeader(qa, doc);
       if (!cleared.ok || getHeaderCheckState(doc) !== 'none') {
         try { await qa.clearAllSelection(); } catch {}
-        await until(() => getHeaderCheckState(doc) === 'none', 100, 2000);
+        await until(() => getHeaderCheckState(doc) === 'none', 100, 2 * _1s);
         if (getHeaderCheckState(doc) !== 'none') {
           if (attempt < 2) { await sleep(500, true); continue; }
           return { ok: false, reason: `clear-incomplete(${getHeaderCheckState(doc)})` };
@@ -2169,7 +2168,7 @@
       let row = (file.row && file.row.isConnected) ? file.row : findRowByFid(file.fid, doc);
       if (!row) {
         try {
-          const found = await scrollToRowByName(qa, doc, file.name, { cacheKey: currentCacheKey(), maxMs: 3000 });
+          const found = await scrollToRowByName(qa, doc, file.name, { cacheKey: currentCacheKey(), maxMs: 3 * _1s });
           if (found) { row = found.row; file.row = found.row; }
         } catch {}
       }
@@ -2186,9 +2185,9 @@
         const lbl = row.querySelector('label.ant-checkbox-wrapper');
         if (lbl) { try { qa.realClick(lbl); } catch {} }
         else { try { const cb = row.querySelector('input.ant-checkbox-input'); if (cb) cb.click(); } catch {} }
-        await until(isSel, 100, 2000);
+        await until(isSel, 100, 2 * _1s);
       }
-      await until(() => getSelectedFids(doc).length > 0, 100, 1000);
+      await until(() => getSelectedFids(doc).length > 0, 100, _1s);
       const state = getHeaderCheckState(doc);
       const fids = getSelectedFids(doc);
       if (fids.length !== 1 || fids[0] !== file.fid) {
@@ -2249,7 +2248,7 @@
         if (close) { try { qa.realClick(close); } catch {} }
       }
       if (stray.length) {
-        await until(() => !stray.some(el => _isVisible(el)), 150, 2000);
+        await until(() => !stray.some(el => _isVisible(el)), 150, 2 * _1s);
         if (stray.some(el => _isVisible(el))) { try { pressKeyOn(doc.body, 'Escape'); } catch {} }
         await sleep(150, true);
       }
@@ -2269,7 +2268,7 @@
       }
       if (inline.length) {
         closedAny = true;
-        await until(() => !inline.some(i => i.isConnected && _isVisible(i)), 120, 1500);
+        await until(() => !inline.some(i => i.isConnected && _isVisible(i)), 120, _1s * 2);
         log(` 🧹 清理了 ${inline.length} 个残留的行内改名框`);
       }
     } catch {}
@@ -2282,7 +2281,7 @@
       }
       if (stray.length) {
         closedAny = true;
-        await until(() => !stray.some(el => el.isConnected && _isVisible(el)), 150, 2000);
+        await until(() => !stray.some(el => el.isConnected && _isVisible(el)), 150, 2 * _1s);
         if (stray.some(el => el.isConnected && _isVisible(el))) { try { pressKeyOn(doc.body, 'Escape'); } catch {} }
         await sleep(150, true);
         log(` 🧹 清理了 ${stray.length} 个残留弹窗`);
@@ -2355,7 +2354,7 @@
     log(` → 改名：点击顶栏「重命名」（已确认仅勾选 1 行）`);
     try { qa.realClick(btn); } catch (e) { warn(' ⚠️ 改名：点击异常', e); return null; }
     const t0 = Date.now();
-    while (Date.now() - t0 < 2500) {
+    while (Date.now() - t0 < _1s * 2) {
       const inline = findInlineRenameInput(originalName, doc);
       if (inline) { log(' ✓ 顶栏「重命名」进入行内编辑'); return inline; }
       const dlg = findNewRenameModal(before, originalName, doc);
@@ -2449,7 +2448,7 @@
    *   found=true      → 命中
    *   found=false timedOut=false → 完整扫描确认不存在
    *   found=false timedOut=true  → 扫描未完成，不能判定"不存在" */
-  async function findExactNameAnywhere(qa, name, doc = document, maxMs = 4000) {
+  async function findExactNameAnywhere(qa, name, doc = document, maxMs = 4 * _1s) {
     const want = normExactName(name);
     if (!want) return { found: false, hit: null, timedOut: false };
     const visible = (qa.scanFileRows(doc) || []).find(f => normExactName(f.name) === want);
@@ -2480,8 +2479,8 @@
     const fid = opts.fid || '';
     const oldName = normExactName(opts.oldName);
     const newName = normExactName(opts.newName);
-    const budgetMs = Number(opts.budgetMs) > 0 ? Number(opts.budgetMs) : 45000;
-    const stableMs = 2000;
+    const budgetMs = Number(opts.budgetMs) > 0 ? Number(opts.budgetMs) : 45 * _1s;
+    const stableMs = 2 * _1s;
     const deadline = Date.now() + budgetMs;
     let stableSince = 0;
     let lastFull = 0;
@@ -2499,9 +2498,9 @@
 
     while (Date.now() < deadline) {
       let seen = visibleExact();
-      if (!seen && Date.now() - lastFull > 3000) {
+      if (!seen && Date.now() - lastFull > 3 * _1s) {
         lastFull = Date.now();
-        const r = await findExactNameAnywhere(qa, newName, doc, 4000);
+        const r = await findExactNameAnywhere(qa, newName, doc, 4 * _1s);
         lastFullResult = r;
         if (r.timedOut) scanIncompleteObserved = true;
         seen = !!(r.found && r.hit && (!fid || !r.hit.fid || r.hit.fid === fid));
@@ -2515,11 +2514,11 @@
       } else {
         stableSince = 0;
       }
-      if (!scrolled && Date.now() > deadline - (budgetMs - 5000)) {
+      if (!scrolled && Date.now() > deadline - (budgetMs - 5 * _1s)) {
         scrolled = true;
-        try { await scrollToRowByName(qa, doc, newName, { cacheKey: currentCacheKey(), maxMs: 4000 }); } catch {}
+        try { await scrollToRowByName(qa, doc, newName, { cacheKey: currentCacheKey(), maxMs: 4 * _1s }); } catch {}
       }
-      if (Date.now() - lastLog > 8000) {
+      if (Date.now() - lastLog > 8 * _1s) {
         lastLog = Date.now();
         const live = fid ? readRowRealName(fid, doc) : '';
         log(`   …仍在等待改名生效（该行当前名：${live ? live.slice(0, 60) : '不在可见区'}）`);
@@ -2528,7 +2527,7 @@
     }
 
     /* 超时：最后再做一次完整判断 */
-    const finalR = await findExactNameAnywhere(qa, newName, doc, 5000);
+    const finalR = await findExactNameAnywhere(qa, newName, doc, 5 * _1s);
     if (finalR.found && (!fid || !finalR.hit.fid || finalR.hit.fid === fid)) {
       log(` ✓ 改名：超时前一刻按完整名确认到「${newName}」`);
       return { ok: true, method: 'timeout-hit' };
@@ -2539,7 +2538,7 @@
       return { ok: false, reason: 'scan-incomplete' };
     }
     if (oldName) {
-      const oldR = await findExactNameAnywhere(qa, oldName, doc, 5000);
+      const oldR = await findExactNameAnywhere(qa, oldName, doc, 5 * _1s);
       if (oldR.found) return { ok: false, reason: 'old-still-exists' };
       if (oldR.timedOut) return { ok: false, reason: 'scan-incomplete' };
     }
@@ -2577,7 +2576,7 @@
     if (!closed) {
       const errText = readRenameErrorText(input.closest('.filename, .file-click-wrap, td') || doc.body, doc);
       pressKeyOn(input, 'Escape');
-      await until(() => editorClosed(), 120, 1500);
+      await until(() => editorClosed(), 120, _1s * 2);
       warn(` ⚠️ 改名：行内编辑未提交${errText ? `，提示「${errText}」` : ''}，已按 Esc 放弃`);
       return errText ? `submit-failed(${errText})` : 'submit-failed';
     }
@@ -2615,7 +2614,7 @@
     let matches = [];
     let vals = [];
     const t0 = Date.now();
-    while (Date.now() - t0 < 1500) {
+    while (Date.now() - t0 < _1s * 2) {
       const ins = collect();
       matches = ins.filter(i => {
         const v = String(i.value ?? '');
@@ -2676,7 +2675,7 @@
     });
     if (!closeRes.ok) {
       const errText = closeRes.errText;
-      const dup = await findExactNameAnywhere(qa, newName, doc, 4000);
+      const dup = await findExactNameAnywhere(qa, newName, doc, 4 * _1s);
       const dupFid = dup.found && dup.hit ? dup.hit.fid : '';
       const looksDup = !!dupFid && (!fid || dupFid !== fid);
       warn(` ⚠️ 改名：确认后弹窗未关闭，提示「${errText}」`
@@ -2690,7 +2689,7 @@
     return 'submitted';
   }
 
-  async function waitRowsForRename(qa, plan, timeout = 8000, doc = document) {
+  async function waitRowsForRename(qa, plan, timeout = 8 * _1s, doc = document) {
     const tokens = [];
     for (const e of plan) {
       const base = normalizeFileName(e.old);
@@ -2729,22 +2728,22 @@
     }
 
     const verdict = await confirmRenamedInList(qa, {
-      fid: m.fid || '', oldName: m.old, newName: m.next, doc, budgetMs: 45000,
+      fid: m.fid || '', oldName: m.old, newName: m.next, doc, budgetMs: 45 * _1s,
     });
 
     if (verdict.ok) {
       log(' ✓ 改名：列表已确认新名');
-      await until(() => !isShareTableLoading(doc), 150, 5000);
+      await until(() => !isShareTableLoading(doc), 150, 5 * _1s);
       await sleep(300, true);
       return { ok: true, confirmed: true, method: verdict.method };
     }
 
     /* 超时时如果旧名确实不存在（且扫描完整），可以视作成功 */
     if (verdict.reason === 'not-found' || verdict.reason === 'old-still-exists') {
-      const oldR = await findExactNameAnywhere(qa, m.old, doc, 3000);
+      const oldR = await findExactNameAnywhere(qa, m.old, doc, 3 * _1s);
       if (!oldR.found && !oldR.timedOut) {
         log(` ✓ 改名：旧名已不在列表，视为改名成功 —— ${m.old} → ${m.next}`);
-        await until(() => !isShareTableLoading(doc), 150, 5000);
+        await until(() => !isShareTableLoading(doc), 150, 5 * _1s);
         await sleep(300, true);
         return { ok: true, confirmed: true, method: 'old-name-gone' };
       }
@@ -2763,7 +2762,7 @@
   /* 返回 {renamed, failed, skipped, confirmed, failedEntries, pairs}；失败会重试一次 */
   async function applyListRenames(qa, plan, opts = {}) {
     const doc = opts.doc || document;
-    const waitMs = Number(opts.waitMs) > 0 ? Number(opts.waitMs) : 8000;
+    const waitMs = Number(opts.waitMs) > 0 ? Number(opts.waitMs) : 8 * _1s;
     const entries = Array.isArray(plan) ? plan.filter(x => x && x.old && x.next) : [];
     if (!entries.length) return { renamed: 0, failed: 0, skipped: 0, confirmed: [], failedEntries: [], pairs: [] };
 
@@ -2786,11 +2785,11 @@
     const takenNames = new Set();   /* 本次已占用的目标名，用于零开销判重 */
 
     const doOne = async (e, label) => {
-      await until(() => !isShareTableLoading(doc), 150, 10000);
+      await until(() => !isShareTableLoading(doc), 150, 10 * _1s);
       await sleep(300, true);
       try {
         await clearAllViaHeader(qa, doc);
-        await until(() => getHeaderCheckState(doc) === 'none', 100, 2000);
+        await until(() => getHeaderCheckState(doc) === 'none', 100, 2 * _1s);
       } catch {}
       /* 上一轮若留下没提交干净的改名框／弹窗，本轮会打开"上一个文件"的编辑器 */
       try { await closeStrayRenameEditors(qa, doc); } catch {}
@@ -2808,7 +2807,7 @@
       }
       if (!loaded) loaded = findListRowByName(qa, e.old, doc);
       if (!loaded) loaded = await untilMaybe(() => findListRowByName(qa, e.old, doc), waitMs);
-      if (!loaded) loaded = await scrollToRowByName(qa, doc, e.old, { cacheKey: currentCacheKey(), maxMs: 6000 });
+      if (!loaded) loaded = await scrollToRowByName(qa, doc, e.old, { cacheKey: currentCacheKey(), maxMs: 6 * _1s });
 
       /* ① 已经是目标名（可能上一趟改成功了只是没确认到）→ 直接算成功 */
       let curReal = '';
@@ -2825,7 +2824,7 @@
       if (!loaded) {
         /* 可见区找不到：全表滚动再找一次目标名，避免"其实改好了但不在可见区"被判失败 */
         let alreadyNew = { found: false, hit: null };
-        try { alreadyNew = await findExactNameAnywhere(qa, e.next, doc, 5000); } catch {}
+        try { alreadyNew = await findExactNameAnywhere(qa, e.next, doc, 5 * _1s); } catch {}
         if (alreadyNew.found && alreadyNew.hit) {
           log(` ↺ 改名：${label} 全表已是目标名，跳过 —— ${e.next}`);
           return { ok: true, missing: false, alreadyDone: true, reason: 'already-target-scan',
@@ -2839,7 +2838,7 @@
       try {
         if (rowLooksBusy(loaded.row)) {
           log(` ⏳ 改名：${label} 该行仍在转存/处理中，等待结束…`);
-          await until(() => !rowLooksBusy(loaded.row), 400, 20000);
+          await until(() => !rowLooksBusy(loaded.row), 400, 20 * _1s);
           await sleep(300, true);
         }
       } catch {}
@@ -2862,7 +2861,7 @@
         return { ok: false, missing: false, reason: 'target-name-exists(与本次另一个条目重名)' };
       }
       try {
-        const dup = await findExactNameAnywhere(qa, e.next, doc, 4000);
+        const dup = await findExactNameAnywhere(qa, e.next, doc, 4 * _1s);
         if (dup.found && dup.hit && !dup.timedOut) {
           const dupFid = dup.hit.fid || '';
           if (!dupFid || !fid || dupFid !== fid) {
@@ -2884,7 +2883,7 @@
 
       try {
         await clearAllViaHeader(qa, doc);
-        await until(() => getHeaderCheckState(doc) === 'none', 100, 2000);
+        await until(() => getHeaderCheckState(doc) === 'none', 100, 2 * _1s);
       } catch {}
       await sleep(250, true);
       return { ok: !!r.ok, missing: false, reason: r.ok ? 'renamed' : (r.reason || 'unknown') };
@@ -2895,8 +2894,8 @@
     for (let round = 0; round < 3 && queue.length; round++) {
       if (round > 0) {
         log(`★ 改名：第 ${round} 趟补做 ${queue.length} 个（等待列表稳定并重建行缓存）`);
-        await sleep(round === 1 ? 2500 : 5000, true);
-        await until(() => !isShareTableLoading(doc), 150, 10000);
+        await sleep(round === 1 ? 2 * _1s : 5 * _1s, true);
+        await until(() => !isShareTableLoading(doc), 150, 10 * _1s);
         try { await scanAllRowsByScroll(qa, doc, { key: currentCacheKey(), useCache: false }); } catch {}
         await sleep(500, true);
       }
@@ -2918,12 +2917,12 @@
      * （改名常常其实成功了，只是当时列表扫描不完整没能确认） */
     if (queue.length) {
       log(`★ 改名：${queue.length} 个未成功，做最后一次全表复核`);
-      await sleep(1500, true);
-      await until(() => !isShareTableLoading(doc), 150, 10000);
+      await sleep(2 * _1s, true);
+      await until(() => !isShareTableLoading(doc), 150, 10 * _1s);
       const still = [];
       for (const e of queue) {
         let r = { found: false, hit: null, timedOut: true };
-        try { r = await findExactNameAnywhere(qa, e.next, doc, 6000); } catch {}
+        try { r = await findExactNameAnywhere(qa, e.next, doc, 6 * _1s); } catch {}
         if (r.found && r.hit) {
           renamed++;
           confirmed.push({ old: e.old, next: e.next, fid: r.hit.fid || e.fid || '' });
@@ -3092,7 +3091,7 @@
    *   ok=true   → 行数达到 expected 且稳定（或 expected 未知但行数稳定）
    *   ok=false  → 超时未达 expected；files 是当前可见区
    * 调用方必须检查 .ok，不能直接用 files。 */
-  async function waitTableStable(qa, doc = document, maxMs = 20000) {
+  async function waitTableStable(qa, doc = document, maxMs = 20 * _1s) {
     const t0 = Date.now();
     /* 头部总数只作参考：它是整个分享的口径（含文件夹本身/其它目录），
      * 永远大于等于当前目录行数；拿它当等式会让每次保存都白等满 maxMs */
@@ -3114,7 +3113,7 @@
       if (cnt > 0 && cnt === lastCount) {
         if (++stableHits >= 2) return { ok: true, files: rows, count: cnt, expected };
       } else {
-        if (cnt > 0 && Date.now() - lastWarn > 3000) {
+        if (cnt > 0 && Date.now() - lastWarn > 3 * _1s) {
           lastWarn = Date.now();
           log(`  ⏳ 首屏 ${cnt} 行（头部 ${expected == null ? '?' : expected}），继续等稳定...`);
         }
@@ -3274,7 +3273,7 @@
         names: batch.map(f => f.name),
       });
 
-      if (bi < batches.length - 1) await waitAllModalsGone(qa, doc, 2000);
+      if (bi < batches.length - 1) await waitAllModalsGone(qa, doc, 2 * _1s);
     }
     return { ok: true, kind: 'done', savedFiles, batchResults, result: overall, details: [] };
   }
@@ -3302,7 +3301,7 @@
       if (reasons.includes('space')) {
         st[key] = keepEps({ ts: Date.now(), attempts: 0, space: 1 });
         gmSet(GM_CD, st);
-        log(`⏳ 空间不足：${key} → 下次最多 ${Math.round(BASE_CD / 60000)} 分钟后重试（attempts 不累加）`);
+        log(`⏳ 空间不足：${key} → 下次最多 ${Math.round(BASE_CD / _1m)} 分钟后重试（attempts 不累加）`);
         return;
       }
       if (r.kind === 'success' || r.kind === 'partial' || r.kind === 'all-saved') {
@@ -3360,7 +3359,7 @@
     const cacheKey = currentCacheKey();
     await ensureTimeDescSort(qa, doc);
 
-    const stable = await waitTableStable(qa, doc, 20000);
+    const stable = await waitTableStable(qa, doc, 20 * _1s);
     let files = (stable.files || []).filter(f => !isFolderFile(f));
     if (!files.length && !stable.ok && stable.expected > 0) {
       warn(` ⚠️ 等待表格稳定超时且无行（期望 ${stable.expected}）`);
@@ -3382,7 +3381,7 @@
       } else {
         warn(` ⚠️ 首次扫描未确认完整（${files.length}/头部 ${expected}），强制全表扫描一次...`);
         await sleep(500, true);
-        files = await scanAllRowsByScroll(qa, doc, { key: cacheKey, useCache: false, maxMs: 40000 });
+        files = await scanAllRowsByScroll(qa, doc, { key: cacheKey, useCache: false, maxMs: 40 * _1s });
         files = (files || []).filter(f => !isFolderFile(f));
         if (files.length < expected && !isLastScanComplete()) {
           warn(` ⚠️ 二次扫描仍未到底（${files.length}/头部 ${expected}），中止本轮以避免误转存`);
@@ -3546,7 +3545,7 @@
 
   /* 分享页进入待机后仍继续等一小段时间的子任务。
    * 场景：后台标签页脚本执行被浏览器推迟 / 父页分批补开，任务可能写得比本页就绪晚。 */
-  function watchChildTaskWhileIdle(qa, ms = 60000) {
+  function watchChildTaskWhileIdle(qa, ms = _1m) {
     const shareId = extractShareId(location.href);
     if (!shareId) return;
     const t0 = Date.now();
@@ -3556,12 +3555,12 @@
       if (Date.now() - t0 > ms) return;
       let task = null;
       try { task = peekTask(shareId); } catch {}
-      if (!task) { setTimeout(tick, 1500); return; }
+      if (!task) { setTimeout(tick, _1s * 2); return; }
       handled = true;
       log(`★ [子任务] 待机期间检测到任务 ${shareId}，立即接管`);
       try { await tryHandleChildTask(qa); } catch (e) { warn('待机期间子任务处理异常', e); }
     };
-    setTimeout(tick, 1500);
+    setTimeout(tick, _1s * 2);
   }
 
 
@@ -3590,7 +3589,7 @@
     }
     const todo = jobs.filter(j => !j.done);
     log(`★ 并行转存：${todo.length} 个链接，${cap ? `并发上限 ${cap}` : '同时打开全部'}，` +
-        `开页间隔 ${stagger}ms，总超时 ${Math.round(timeout / 1000)}s`);
+        `开页间隔 ${stagger}ms，总超时 ${Math.round(timeout / _1s)}s`);
 
     const openOne = async (j) => {
       /* 必须先写任务再开页：子页脚本一就绪就会 consumeTask，晚写会让它直接进"待机" */
@@ -3677,7 +3676,7 @@
           j.result = j.opened ? { kind: 'timeout', message: 'tab-timeout' } : { kind: 'fail', message: 'not-opened' };
           j.done = true;
         }
-        warn(` ⚠️ 并行转存超时（${Math.round((Date.now() - t0) / 1000)}s），${lost.length} 个未收到结果`);
+        warn(` ⚠️ 并行转存超时（${Math.round((Date.now() - t0) / _1s)}s），${lost.length} 个未收到结果`);
         break;
       }
       try {
@@ -3696,7 +3695,7 @@
       return m;
     }, {});
     log(`★ 并行转存结束：${Object.entries(kinds).map(([k, n]) => `${k}×${n}`).join('，')}` +
-        `（耗时 ${Math.round((Date.now() - t0) / 1000)}s）`);
+        `（耗时 ${Math.round((Date.now() - t0) / _1s)}s）`);
     return jobs;
   }
 
@@ -3997,7 +3996,7 @@
       out.fids = removed.map(v => v.fid);
       out.names = removed.map(v => v.name);
       log(` 🧹 改名：已删除 ${removed.length} 个同名旧文件`);
-      try { await until(() => !isShareTableLoading(doc), 150, 8000); } catch {}
+      try { await until(() => !isShareTableLoading(doc), 150, 8 * _1s); } catch {}
       await sleep(500, true);
     }
     if (still.size) {
@@ -4058,7 +4057,7 @@
 
     let preRows = [];
     try {
-      preRows = await scanAllRowsByScroll(qa, document, { key: currentCacheKey(), useCache: false, maxMs: 12000 }) || [];
+      preRows = await scanAllRowsByScroll(qa, document, { key: currentCacheKey(), useCache: false, maxMs: 12 * _1s }) || [];
     } catch (e) {
       warn('⚠️ 改名：转存前快照失败', e);
       preRows = qa.scanFileRows(document) || [];
@@ -4221,7 +4220,7 @@
               const purged = await purgeConflictingOldRows(qa, plan, preRows, document);
               if (purged.deleted) {
                 log(` 🧹 改名：删除 ${purged.deleted} 个同名旧文件后重建行缓存`);
-                try { await scanAllRowsByScroll(qa, document, { key: currentCacheKey(), useCache: false, maxMs: 12000 }); } catch {}
+                try { await scanAllRowsByScroll(qa, document, { key: currentCacheKey(), useCache: false, maxMs: 12 * _1s }); } catch {}
                 await sleep(300, true);
               }
             } catch (e) { warn(' ⚠️ 改名：清理同名旧文件失败（继续改名）', e); }
@@ -4249,7 +4248,7 @@
         let renameStepOk = true;
         if (plan.length) {
           try {
-            renameReport = await applyListRenames(qa, plan, { waitMs: refreshRes.ok ? 8000 : 1500 });
+            renameReport = await applyListRenames(qa, plan, { waitMs: refreshRes.ok ? 8 * _1s : _1s * 2 });
           } catch (e) {
             warn('⚠️ 改名过程异常', e);
             renameStepOk = false;
@@ -4365,7 +4364,7 @@
     if (expected && allFiles.length < expected && !isLastScanComplete()) {
       warn(` ⚠️ 扫描未确认完整（${allFiles.length}/头部 ${expected}），强制重扫一次`);
       await sleep(500, true);
-      const retry = (await scanAllRowsByScroll(qa, document, { key: cacheKey, useCache: false, maxMs: 40000 }) || []).filter(f => !isFolderFile(f));
+      const retry = (await scanAllRowsByScroll(qa, document, { key: cacheKey, useCache: false, maxMs: 40 * _1s }) || []).filter(f => !isFolderFile(f));
       if (retry.length > allFiles.length) allFiles = retry;
       if (allFiles.length < expected && !isLastScanComplete()) {
         if (!confirm(`⚠️ 扫描仍不完整（${allFiles.length}/头部 ${expected}，可能还没加载完），可能导致漏转存。\n\n继续？`)) return;
@@ -4574,8 +4573,8 @@
   let _resourceTriggerTimer = null;
   let _autoCheckHeartbeat = null;
   let _autoCheckScheduledAt = 0;
-  const AUTO_CHECK_TICK_MS = 5 * 60 * 1000;
-  const AUTO_CHECK_HORIZON_MS = 6 * 60 * 60 * 1000;
+  const AUTO_CHECK_TICK_MS = 5 * _1m;
+  const AUTO_CHECK_HORIZON_MS = 6 * _1h;
 
   /* 自动触发只属于列表首页（/page/1 视同首页）；其它页面只留手动入口 */
   function isAutoTriggerPage() {
@@ -4604,11 +4603,11 @@
         _resourceTriggerTimer = null;
         if (!isAutoTriggerPage()) return;
         try { runQuarkAutoTrigger({ quiet: true }); } catch (e) { warn('到点自动检查失败', e); }
-      }, Math.max(5000, wait + 5000));
+      }, Math.max(5 * _1s, wait + 5 * _1s));
       /* 心跳每 5 分钟会重排一次定时器，只有目标时间真的变了才打日志 */
-      if (Math.abs(next - _autoCheckScheduledAt) > 5000) {
+      if (Math.abs(next - _autoCheckScheduledAt) > 5 * _1s) {
         _autoCheckScheduledAt = next;
-        log(`⏰ 下次自动检查（${why}）：${new Date(next).toLocaleString()}（约 ${Math.max(1, Math.round(wait / 60000))} 分钟后）`);
+        log(`⏰ 下次自动检查（${why}）：${new Date(next).toLocaleString()}（约 ${Math.max(1, Math.round(wait / _1m))} 分钟后）`);
       }
     } catch (e) { warn('安排自动检查失败', e); }
   }
@@ -4625,7 +4624,7 @@
       try { pushRecordNotesToHost(true); } catch (e) { warn('同步记录列失败', e); }
       try { syncNextEpFromRecords(); } catch (e) { warn('同步下集失败', e); }
     }, AUTO_CHECK_TICK_MS);
-    log(`💓 自动检查心跳已启动（每 ${Math.round(AUTO_CHECK_TICK_MS / 60000)} 分钟）`);
+    log(`💓 自动检查心跳已启动（每 ${Math.round(AUTO_CHECK_TICK_MS / _1m)} 分钟）`);
   }
 
   function runQuarkAutoTrigger(opts = {}) {
@@ -4950,13 +4949,13 @@
   function startTriggerTitleTimer() {
     refreshTriggerTitles();
     if (_triggerTitleTid) return;
-    _triggerTitleTid = setInterval(refreshTriggerTitles, 1000);
+    _triggerTitleTid = setInterval(refreshTriggerTitles, _1s);
   }
 
   /* ===== CD 明细悬浮提示：悬停插入的 UI（如“CD N”）时，列出正在 CD 的条目与下一次尝试时间 ===== */
   const CD_TIP_ID = 'acgrip-quark-cd-tip';
   const CD_TIP_MAX_ROWS = 12;
-  const CD_NAME_TTL = 10 * 1000;
+  const CD_NAME_TTL = 10 * _1s;
   let _cdTipAnchor = null;
   let _cdTipTimer = null;
   let _cdTipReposition = null;
@@ -4971,11 +4970,11 @@
   }
 
   function fmtRemain(ms) {
-    const sec = Math.max(0, Math.floor(ms / 1000));
-    const d = Math.floor(sec / 86400);
-    const h = Math.floor((sec % 86400) / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = sec % 60;
+    const sec = Math.max(0, Math.floor(ms / _1s));
+    const d = Math.floor(sec / _1d / _1s);
+    const h = Math.floor((sec % (_1d / _1s)) / (_1h / _1s));
+    const m = Math.floor((sec % (_1h / _1s)) / (_1m / _1s));
+    const s = sec % (_1m / _1s);
     if (d > 0) return `${d} 天 ${h} 小时`;
     if (h > 0) return `${h} 小时 ${m} 分`;
     if (m > 0) return `${m} 分 ${s} 秒`;
@@ -4988,7 +4987,7 @@
     const pad = n => String(n).padStart(2, '0');
     const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
     const dayStart = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-    const deltaDays = Math.round((dayStart(d) - dayStart(now)) / 86400000);
+    const deltaDays = Math.round((dayStart(d) - dayStart(now)) / _1d);
     if (deltaDays === 0) return hm;
     if (deltaDays === 1) return `明天 ${hm}`;
     if (deltaDays === -1) return `昨天 ${hm}`;
@@ -5206,7 +5205,7 @@
     };
     paint();
     if (_cdTipTimer) clearInterval(_cdTipTimer);
-    _cdTipTimer = setInterval(paint, 1000);
+    _cdTipTimer = setInterval(paint, _1s);
     /* 面板内部可滚动：滚动/缩放时立即跟随，不必等下一秒的定时刷新 */
     if (!_cdTipReposition) {
       _cdTipReposition = () => {
@@ -5259,7 +5258,7 @@
     const infoTimer = setInterval(() => {
       if (!info.isConnected) { clearInterval(infoTimer); return; }
       refreshInfo();
-    }, 10000);
+    }, 10 * _1s);
     inp.addEventListener('input', () => { GM_setValue(GM_FOLDER, inp.value.trim()); refreshInfo(); });
     inp.addEventListener('blur', () => { inp.value = getFolderId().trim(); refreshInfo(); });
     sec.querySelector('#resetQuarkCdBtn').onclick = () => {
@@ -5311,7 +5310,7 @@
     /* 顺手做一次通信残留清理（含值为 null 的历史空键），不必等打开夸克页 */
     try { cleanupBridgeComm(); } catch {}
     if (isAutoTriggerPage()) {
-      setTimeout(() => { try { runQuarkAutoTrigger(); } catch (e) { warn(e); } }, 5000);
+      setTimeout(() => { try { runQuarkAutoTrigger(); } catch (e) { warn(e); } }, 5 * _1s);
     }
     /* 页面一直开着也要能到点触发（资源时间/CD 到期），并定期把记录同步进表格 */
     try { startAutoCheckHeartbeat(); } catch (e) { warn('启动自动检查心跳失败', e); }
@@ -5320,7 +5319,7 @@
     setTimeout(() => {
       try { pushRecordNotesToHost(true); } catch (e) { warn(e); }
       try { syncNextEpFromRecords(); } catch (e) { warn(e); }
-    }, 3000);
+    }, 3 * _1s);
     window.addEventListener('acgrip-bangumi-saved', () => {
       try {
         unsafeWindow.acgripApi?.refreshAirDates?.();
@@ -5354,8 +5353,8 @@
       });
     } catch {}
     registerFullResaveDebugMenu();
-    setTimeout(() => { try { sweepObsoleteRecords(); } catch (e) { warn('过期清理失败', e); } }, 2000);
-    setInterval(() => { try { sweepObsoleteRecords(); } catch (e) { warn('过期清理失败', e); } }, 6 * 60 * 60 * 1000);
+    setTimeout(() => { try { sweepObsoleteRecords(); } catch (e) { warn('过期清理失败', e); } }, 2 * _1s);
+    setInterval(() => { try { sweepObsoleteRecords(); } catch (e) { warn('过期清理失败', e); } }, 6 * _1h);
     try {
       unsafeWindow.acgripQuarkBridge = {
         version: '1.7.0',
@@ -5396,7 +5395,7 @@
   }
 
   /* ===== 夸克端入口 ===== */
-  async function waitForQA(timeout = 10000) {
+  async function waitForQA(timeout = 10 * _1s) {
     /* 探测型：QA 脚本没装/未启用时，等不到也要能返回 null（否则子页永远不处理任务） */
     return await untilMaybe(() => {
       const qa = unsafeWindow.quarkAssistant;
@@ -5453,11 +5452,11 @@
     const t0 = Date.now();
     const st = await g.waitReady(GATE_WAIT_MS);
     if (!st) {
-      warn(`⛔ [${tag}] 等待挂起标记超时（${Math.round((Date.now() - t0) / 1000)}s）`);
+      warn(`⛔ [${tag}] 等待挂起标记超时（${Math.round((Date.now() - t0) / _1s)}s）`);
       return { ok: false, reason: 'gate-timeout', gate: g };
     }
     warn(`★ [${tag}] 挂起门：state=${st.state}，round=${st.round}，note=${st.note || '-'}` +
-         `（等待 ${Math.round((Date.now() - t0) / 1000)}s）`);
+         `（等待 ${Math.round((Date.now() - t0) / _1s)}s）`);
     if (st.state !== 'ready') return { ok: false, reason: 'gate-' + st.state, gate: g, snap: st };
     if (st.cleanup && st.cleanup.ok !== true) {
       warn(`⛔ [${tag}] 挂起门是"降级放行"（清理未完成：${st.cleanup.reason || '?'}），不打开子任务`);
@@ -5484,8 +5483,8 @@
       } catch {}
       return 0;
     })();
-    if (navTs > 0 && navTs < autoTs - 3000) {
-      log(`自动触发：本页在触发前 ${Math.round((autoTs - navTs) / 1000)}s 就已打开，不消费（留给 acg 打开的页面）`);
+    if (navTs > 0 && navTs < autoTs - 3 * _1s) {
+      log(`自动触发：本页在触发前 ${Math.round((autoTs - navTs) / _1s)}s 就已打开，不消费（留给 acg 打开的页面）`);
       return false;
     }
     _autoRunning = true;
@@ -5577,12 +5576,12 @@
       ensureTimeDescSort(qa, document).then(async (r) => {
         log(`★ 分享页初始化排序结果：${JSON.stringify(r)}`);
         if (r && r.ok && r.method !== 'already') {
-          await until(() => !isShareTableLoading(document), 150, 15000);
+          await until(() => !isShareTableLoading(document), 150, 15 * _1s);
           refreshShareUI(qa);
         }
       });
       (async () => {
-        await until(() => !isShareTableLoading(document), 150, 20000);
+        await until(() => !isShareTableLoading(document), 150, 20 * _1s);
         refreshShareUI(qa);
         log(`★ 分享页初始化（可见区）：扫描 ${qa.scanFileRows(document).length}`);
       })();

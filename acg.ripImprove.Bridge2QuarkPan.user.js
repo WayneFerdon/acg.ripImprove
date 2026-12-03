@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name acg.ripImprove.Bridge2QuarkPan
 // @namespace http://tampermonkey.net/
-// @version 3.23.0
+// @version 3.24.0
 // @description acg.rip 桥接：夸克转存业务编排（全表一次滚动 + 内存缓存；单行定位优先可见区 + 估计位置；表头状态快速返回；记录不按时间过期，过期只依据 acg.rip 清单；转存刷新后按 acg 最终名称改名 acg名称+原始文件名；跨标签页即时触发；多个子任务并行转存（同时打开全部分享页；任务/结果按 shareId 独立存键避免并发覆盖）；子任务前等待夸克助手 unsafeWindow 挂起门（清理完成才动子任务）；子任务/刷新/改名确认后放行挂起门，自动下载与关页交给夸克助手；改名时记录曾用名；匹配按最新名→曾用名→[bgm]兜底；全量重转时写入诊断 Debug；扫描不完整时中止转存；后台标签页加大步进与超时；关键等待严格化：超时≠成功；CD 状态按 shareId 去重；面板只显示统一的“待处理”（有下一集且该集未处理）；没有下一集时清掉 CD 且不再显示，悬停可看有下一集/已处理/冷却条目与下次尝试时间；转存记录以 shareId 为 key（不带 URL 前缀）且不再冗余 names/shareId 字段；链接规则行按“播出时间+资源偏移”到点才触发；记录列显示夸克已转存文件名，纯数字文件名或规则里的 ?match= 正则自动推进下集；页面常开时 5 分钟心跳，资源时间/CD 到期自动检查并同步表格）
 // @match *://acg.rip/*
 // @match https://pan.quark.cn/*
@@ -1266,6 +1266,23 @@
     return null;
   }
 
+  /* 分享已失效页（如「该分享已失效，不可访问」）：页面只有 ShareError 容器，
+   * 没有任何表格/表头。此时调用方必须按「无文件」返回，不能去等排序表头或表格行数，
+   * 否则无超时的 until() 会把子任务一直挂住，最终被父页判为 timeout。 */
+  function isShareInvalidPage(doc = document) {
+    try {
+      const err = doc.querySelector('[class*="ShareError--content"]');
+      if (!err) return false;
+      const txt = String(err.textContent || '').replace(/\s+/g, '');
+      if (!/分享已失效|分享链接已失效|链接已失效|分享不存在|文件已失效|文件不存在|不可访问|已过期/.test(txt)) return false;
+      /* 正常分享页不会同时出现错误页容器；若表格确实还在渲染/加载，以表格为准，避免误判。
+       * 失效页有时残留一个空 .ant-table-wrapper，光看容器存在会漏判，故要求有真实行或在加载。 */
+      const table = doc.querySelector('.ant-table-wrapper');
+      if (table && (table.querySelector('tr[data-row-key]') || isShareTableLoading(doc))) return false;
+      return true;
+    } catch { return false; }
+  }
+
   /* ===== 扫描完整性状态 =====
    * 头部"共 N 个文件"是**整个分享**的口径（含文件夹本身、含各子目录里的文件），
    * 进子文件夹后数字不变，因此它只能当"上界"，不能用来判当前目录是否扫全。
@@ -1621,6 +1638,11 @@
     return 'none';
   }
   async function ensureTimeDescSort(qa, doc = document) {
+    /* 失效分享页没有表头且永远不会出现，直接返回；由调用方按「无文件」处理 */
+    if (isShareInvalidPage(doc)) {
+      log(' 分享已失效（无可转存文件），跳过排序等待');
+      return { ok: false, reason: 'invalid-share' };
+    }
     /* 前置型：列表页必然有"修改日期"表头，等不到只可能是还没渲染 → 一直等 */
     const th0 = await until(() => findTimeSortHeader(doc));
     if (getThSortState(th0) === 'desc') {
@@ -3330,6 +3352,11 @@
 
   /* ===== 分享页准备 ===== */
   async function prepareShareSave(qa, doc = document, opts = {}) {
+    /* 文件/分享已失效 → 与正常空分享走同一条返回路径（子任务写 skip/no-files，父页不重试） */
+    if (isShareInvalidPage(doc)) {
+      log(' ⚠️ 分享已失效（无可转存文件），按「无文件」返回');
+      return { ok: false, kind: 'no-files', files: [] };
+    }
     const cacheKey = currentCacheKey();
     await ensureTimeDescSort(qa, doc);
 
@@ -4325,6 +4352,7 @@
 
   /* ===== 分享页：手动转存当前页 ===== */
   async function runSaveCurrentPage(qa) {
+    if (isShareInvalidPage(document)) { alert('当前页无文件（或仅含文件夹）'); return; }
     await ensureTimeDescSort(qa, document);
     const url = normalizeShareKey(location.href);
     const rkey = recordKey(location.href);

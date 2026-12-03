@@ -21,35 +21,35 @@
 
   const PREFIX = '[夸克助手]';
   const GM_DL_RECORDS = 'quark_auto_dl_records';
-  const DL_TTL = 24 * 60 * 60 * 1000;   /* 只用于保留期（删过期文件+清记录），不参与"是否已下载"判断 */
-  const THROTTLE = 5000;
+  const _1s = 1000, _1m = 60 * _1s, _1h = 60 * _1m, _1d = 24 * _1h, _1w = 7 * _1d;
+  const DL_TTL = _1d;   /* 只用于保留期（删过期文件+清记录），不参与"是否已下载"判断 */
+  const THROTTLE = 5 * _1s;
   const BUSY_KEY = 'acgrip_bridge_busy';
   const PAUSE_KEY = 'quark_auto_pause_state';
   /* 跨脚本（同标签页）通信：只放 sessionStorage，不落盘 */
   const ACG_FLAG_KEY = 'acgrip_acg_invoked';
   const GATE_KEY = '__acgripQuarkGate';
-  const _1s = 1000;
 
   /* 流程参数 */
-  const LIST_WAIT_MS = 45000;      // 等列表就绪
-  const NOT_ACG_GRACE_MS = 5000;   // 非 acg 唤起时，留给桥接自报身份的时间
-  const CLOSE_DELAY_MS = 5000;     // 下载触发后关页延时
+  const LIST_WAIT_MS = 45 * _1s;      // 等列表就绪
+  const NOT_ACG_GRACE_MS = 5 * _1s;   // 非 acg 唤起时，留给桥接自报身份的时间
+  const CLOSE_DELAY_MS = 5 * _1s;     // 下载触发后关页延时
 
   /* FDM（AutoCleanOrMoveFDMCache.pyw）本地桥：拿到"下载已完成"的信号后删云端文件 */
   const FDM_BRIDGE = 'http://127.0.0.1:8732';
-  const FDM_POLL_MS = 60000;        // 后台轮询间隔（FDM 完成 → 删云端，异步）
-  const FDM_ERR_POLL_MS = 60000;    // FDM 失败（HttpError/412）→ 清记录重下的轮询间隔
+  const FDM_POLL_MS = _1m;        // 后台轮询间隔（FDM 完成 → 删云端，异步）
+  const FDM_ERR_POLL_MS = _1m;    // FDM 失败（HttpError/412）→ 清记录重下的轮询间隔
   /* FDM 已完成、但本地没有对应下载记录、列表里也确实没有的项：
    * 不立刻 ack（怕误删），先记账，满 7 天且列表确认干净后才 ack 掉，避免永远挂着。 */
   const GM_FDM_UNMATCHED = 'quark_fdm_unmatched';
-  const FDM_UNMATCHED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const FDM_UNMATCHED_TTL_MS = _1w;
   /* 清记录的三道保险：
    *   GM_DL_MISSING   "文件已不在列表"必须连续两轮（间隔 ≥ 10 分钟）都确认才清，
    *                   单轮扫描漏行 / 假空目录不会造成误清；
    *   GM_CLEAR_AUDIT  每次清记录留痕（原因、fid、文件名、目录），出事可倒查。 */
   const GM_DL_MISSING = 'quark_dl_missing';
   const GM_CLEAR_AUDIT = 'quark_clear_audit';
-  const MISSING_MIN_GAP_MS = 10 * 60 * 1000;
+  const MISSING_MIN_GAP_MS = 10 * _1m;
 
   const log = (...a) => console.log(PREFIX, ...a);
   const warn = (...a) => console.warn(PREFIX, ...a);
@@ -93,9 +93,9 @@
     }
   }
 
-  async function sleep(ms, isForBattle) {
+  async function sleep(ms, subsecond) {
     if (!ms || ms <= 0) return;
-    if (!isForBattle || ms >= _1s) {
+    if (!subsecond || ms >= _1s) {
       return new Promise((resolve) => setTimeout(resolve, ms));
     }
     ms = Math.max(ms, 50);
@@ -716,7 +716,7 @@
     }
     const g = await untilOrGiveUp(
       () => document.querySelector('.pl-button-mode[data-mode="api"]'),
-      100, 3000
+      100, 3 * _1s
     );
     if (!g.ok) throw new Error('找不到 API 下载菜单项');
     const itemEl = g.result;
@@ -743,7 +743,7 @@
   /* 收集下载助手返回的直链。
    * 关键：弹窗里的链接是**陆续渲染**的，旧实现见到第一个 .listener-link-api 就返回，
    * 100+ 个文件会被截成只有前几个。这里等数量稳定（或达到期望数量）再取。 */
-  async function collectApiLinks(timeout = 15000, expectCount = 0) {
+  async function collectApiLinks(timeout = 15 * _1s, expectCount = 0) {
     const t0 = Date.now();
     let popup = null;
     let lastCount = -1;
@@ -757,7 +757,7 @@
         if (n > 0) {
           if (n !== lastCount) { lastCount = n; stableSince = Date.now(); }
           if (expectCount > 0 && n >= expectCount) break;
-          if (Date.now() - stableSince >= 1200) break;
+          if (Date.now() - stableSince >= 2  * _1s) break;
         }
       }
       await sleep(200, true);
@@ -801,7 +801,7 @@
   }
 
   function waitForApiReady() {
-    return until(() => document.querySelector('.quark-button.pl-button'), 500, 20000);
+    return until(() => document.querySelector('.quark-button.pl-button'), 500, 20 * _1s);
   }
 
 
@@ -819,7 +819,7 @@
     }
   }
 
-  async function selectRow(row, timeout = 1500) {
+  async function selectRow(row, timeout = 2 * _1s) {
     const isChecked = () => {
       const i = row.querySelector('input.ant-checkbox-input');
       return !!(i && i.checked) || row.classList.contains('ant-table-row-selected');
@@ -855,7 +855,7 @@
   async function fdmTaskState(link) {
     if (!fdmAvailable()) return { ok: false, reason: 'no-api' };
     try {
-      const r = await fdmRequest('/queued', { method: 'POST', data: fdmLinkPayload(link), timeout: 1200 });
+      const r = await fdmRequest('/queued', { method: 'POST', data: fdmLinkPayload(link), timeout: 2 * _1s });
       if (!r || r.ok !== true) return { ok: false, reason: (r && r.error) || 'bad-response' };
       return {
         ok: true,
@@ -961,7 +961,7 @@
       }
       if (!it) continue;
       const recTs = recordTs(rec);
-      const failTs = Number(it.lastResultTime || 0) * 1000;
+      const failTs = Number(it.lastResultTime || 0) * _1s;
       if (recTs > 0 && failTs > 0 && failTs < recTs) continue;   /* 遗留的旧失败 */
       hit.push({ fid, item: it, name: nm || fdmErrNameOf(it), how });
     }
@@ -991,8 +991,8 @@
     try {
       const r = await fdmRequest('/queued', {
         method: 'POST',
-        data: { urls, name, windowSec: 7 * 24 * 3600 },
-        timeout: 1500,
+        data: { urls, name, windowSec: _1w / _1s },
+        timeout: 2 * _1s,
       });
       return !!(r && r.ok && r.queued);
     } catch { return false; }
@@ -1014,7 +1014,7 @@
   async function fdmPendingKeys() {
     if (!fdmAvailable()) return null;
     try {
-      const r = await fdmRequest('/pending', { timeout: 2500 });
+      const r = await fdmRequest('/pending', { timeout: 3 * _1s });
       if (!r || r.ok !== true) return null;
       const paths = new Set(), names = new Set();
       for (const it of (Array.isArray(r.items) ? r.items : [])) {
@@ -1054,8 +1054,8 @@
     try {
       r = await fdmRequest('/errors', {
         method: 'POST',
-        data: { windowSec: 7 * 24 * 3600, limit: 500 },
-        timeout: 3000,
+        data: { windowSec: _1w / _1s, limit: 500 },
+        timeout: 3 * _1s,
       });
     } catch (e) {
       return { ok: false, reason: (e && e.message) || 'unreachable', cleared: 0, errors: 0, fids: [] };
@@ -1128,8 +1128,8 @@
    *   2) 重试账本落盘（GM_ERR_RETRY）：刷新/换标签页不再清零，同一 fid 最多重试 3 次；
    *   3) 已在 /pending（本地确实下完并搬走）的文件永不清记录。 */
   const ERR_RETRY_MAX = 3;
-  const ERR_RETRY_GAP_MS = 10 * 60 * 1000;
-  const ERR_CLEAR_MIN_AGE_MS = 10 * 60 * 1000;
+  const ERR_RETRY_GAP_MS = 10 * _1m;
+  const ERR_CLEAR_MIN_AGE_MS = 10 * _1m;
   const GM_ERR_RETRY = 'quark_err_retry';
   let _errWatchBusy = false;
 
@@ -1139,7 +1139,7 @@
     const now = Date.now();
     for (const [fid, v] of Object.entries(m)) {
       if (!v || typeof v !== 'object') continue;
-      if (now - Number(v.at || 0) > 24 * 3600 * 1000) continue;   /* 24h 前的账不再算 */
+      if (now - Number(v.at || 0) > _1d) continue;   /* 24h 前的账不再算 */
       out[fid] = { n: Number(v.n || 0), at: Number(v.at || 0) };
     }
     return out;
@@ -1246,7 +1246,7 @@
         result.reason = 'busy';
         return result;
       }
-      const g = await untilOrGiveUp(() => !downloadRunning, 500, 180000);
+      const g = await untilOrGiveUp(() => !downloadRunning, 500, 3 * _1m);
       if (!g.ok) {
         warn('★ 自动下载：等待超时，仍被占用');
         result.reason = 'busy-timeout';
@@ -1361,7 +1361,7 @@
       await waitWhilePaused();
       setStatus('获取链接中...', 'running');
       await triggerApiDownload();
-      const links = await collectApiLinks(Math.max(15000, Math.min(60000, order.length * 400)), order.length);
+      const links = await collectApiLinks(Math.max(15 * _1s, Math.min(_1m, order.length * 400)), order.length);
       result.totalLinks = links ? links.length : 0;
       if (!links || !links.length) {
         const err = document.querySelector('.swal2-icon.swal2-error, .swal2-icon.swal2-warning');
@@ -1453,7 +1453,7 @@
       }
       const cb = document.querySelector('.swal2-close');
       if (cb && isVisible(cb)) realClick(cb);
-      await until(() => !document.querySelector('.swal2-popup'), 100, 3000);
+      await until(() => !document.querySelector('.swal2-popup'), 100, 3 * _1s);
       /* 下载已触发，必须清空勾选：否则这批文件会一直处于选中态，
        * 后续清理点"删除"时会把它们一并删掉（虚拟滚动下行数很多，逐行清不掉） */
       await clearAllSelection();
@@ -1602,7 +1602,7 @@
     const tag = opts.tag || 'list';
     const maxWaitMs = Number(opts.maxWaitMs) > 0 ? Number(opts.maxWaitMs) : LIST_WAIT_MS;
 
-    const hasWrap = await until(() => tableWrap(), 200, 15000);
+    const hasWrap = await until(() => tableWrap(), 200, 15 * _1s);
     if (!hasWrap) return { ok: false, reason: 'no-table' };
 
     let lastSig = '';
@@ -1798,7 +1798,7 @@
         const nowTs = Date.now();
         if (!loadingSince) loadingSince = nowTs;
         else if (nowTs - loadingSince >= LIST_WAIT_MS) {
-          warn(`  [${tag}] 整表 loading 已持续 ${Math.round((nowTs - loadingSince) / 1000)}s → 按未确认结束（列表没加载出来）`);
+          warn(`  [${tag}] 整表 loading 已持续 ${Math.round((nowTs - loadingSince) / _1s)}s → 按未确认结束（列表没加载出来）`);
           stalled = true;
           break;
         }
@@ -1850,7 +1850,7 @@
       lastSig = sig;
 
       /* 长时间滚动时每 5s 留一条诊断，卡住时能看出卡在"加载更多"还是滚动无效 */
-      if (Date.now() - lastDiag >= 5000) {
+      if (Date.now() - lastDiag >= 5 * _1s) {
         lastDiag = Date.now();
         log(`  [${tag}] 扫描中：文件 ${files.length} / 数据行 ${allKeys.size} / 状态 ${state}，` +
             `scrollTop=${Math.round(body.scrollTop)}/${Math.round(maxTop)}，更多批次=${more}，加载中=${hasLoadingMore()}`);
@@ -1931,7 +1931,7 @@
   let _listSnapshot = null;
   function invalidateListSnapshot() { _listSnapshot = null; }
   /* 只返回"当前目录 + 完整 + 10 分钟内"的快照；过期快照不能用来判断文件是否还在列表 */
-  function freshListSnapshot(maxAgeMs = 10 * 60 * 1000) {
+  function freshListSnapshot(maxAgeMs = 10 * _1m) {
     const s = _listSnapshot;
     if (!s || !s.complete) return null;
     if (s.scope !== currentListScope()) return null;
@@ -1941,7 +1941,7 @@
 
   async function collectFullList(opts = {}) {
     const scope = currentListScope();
-    const reuseMs = opts.force ? 0 : 1500;
+    const reuseMs = opts.force ? 0 : 2 * _1s;
     if (_listSnapshot && _listSnapshot.complete && _listSnapshot.scope === scope &&
         Date.now() - _listSnapshot.at <= reuseMs) return _listSnapshot;
     const scan = await scanAllRowsWithScroll({ tag: opts.tag || 'full', onProgress: opts.onProgress });
@@ -1967,7 +1967,7 @@
     const step = Math.max(160, Math.floor((body.clientHeight || 400) * 0.8));
     const sleepStep = isHidden ? 220 : 90;
     /* 上限只防「永远推不动」，按目标数放大（1000 个文件约需 1100 轮） */
-    const maxLoops = Number(opts.maxLoops) > 0 ? Number(opts.maxLoops) : Math.min(20000, Math.max(600, list.length * 4 + 400));
+    const maxLoops = Number(opts.maxLoops) > 0 ? Number(opts.maxLoops) : Math.min(20 * _1s, Math.max(600, list.length * 4 + 400));
 
     const originTop = body.scrollTop;
     try { body.scrollTop = 0; } catch {}
@@ -2049,7 +2049,7 @@
   async function scrollRowIntoViewRaw(fid, opts = {}) {
     const isHidden = !!document.hidden;
     /* 后台标签页里每步 ~1s（定时器节流），必须放大超时，否则长列表找不到目标行 */
-    const maxMs = Number(opts.maxMs) > 0 ? Number(opts.maxMs) : (isHidden ? 20000 : 8000);
+    const maxMs = Number(opts.maxMs) > 0 ? Number(opts.maxMs) : (isHidden ? 20 * _1s : 8 * _1s);
     const stepSleep = isHidden ? 260 : 110;
     let row = findRowByFid(fid);
     if (row) return row;
@@ -2067,7 +2067,7 @@
       if (Date.now() - t0 > maxMs) return null;
       const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
       if (atBottom) {
-        if (hasLoadingMore()) { await until(() => !hasLoadingMore(), 150, 4000); continue; }
+        if (hasLoadingMore()) { await until(() => !hasLoadingMore(), 150, 4 * _1s); continue; }
         await sleep(200, true);
         return findRowByFid(fid);
       }
@@ -2086,7 +2086,7 @@
     const lbl = row.querySelector('label.ant-checkbox-wrapper');
     if (!lbl) return false;
     realClick(lbl);
-    const ok = await until(() => (isOn() === desired ? true : null), 80, 2000);
+    const ok = await until(() => (isOn() === desired ? true : null), 80, 2 * _1s);
     return !!ok;
   }
 
@@ -2118,7 +2118,7 @@
   }
 
   /* 步骤 2 的"await until 文件已删除"：以行消失 + toast 为准（真伪由刷新后重扫复核） */
-  async function awaitRowsGone(fids, timeout = 25000) {
+  async function awaitRowsGone(fids, timeout = 25 * _1s) {
     const alive = () => fids.filter(fid => !!findRowByFid(fid)).length;
     const t0 = Date.now();
     const r = await until(() => {
@@ -2126,7 +2126,7 @@
       if (/删除失败|无法删除|操作失败|不支持/.test(toast)) return 'fail';
       if (alive() === 0) {
         if (/删除成功|已删除|删除完成/.test(toast)) return 'success';
-        if (Date.now() - t0 > 1200) return 'gone';
+        if (Date.now() - t0 > 2 * _1s) return 'gone';
       }
       return null;
     }, 250, timeout);
@@ -2140,7 +2140,7 @@
    *   no-refresh-btn / no-loading-signal → 没点到或没看到动画，但 DOM 仍是"服务端已确认"的状态，可继续 */
   async function refreshListAndWait(opts = {}) {
     const tag = opts.tag || 'refresh';
-    const settleMs = Number(opts.settleMs) > 0 ? Number(opts.settleMs) : 20000;
+    const settleMs = Number(opts.settleMs) > 0 ? Number(opts.settleMs) : 20 * _1s;
     let w = tableWrap();
     if (!w) return { ok: false, reason: 'no-table' };
     const btn = document.querySelector('.fl-refresh') ||
@@ -2150,12 +2150,12 @@
     for (let attempt = 1; attempt <= 2; attempt++) {
       const target = btn.querySelector('img') || btn;
       realClick(target);
-      const appeared = await until(() => isLoadingAnimPresent(), 80, 3500);
+      const appeared = await until(() => isLoadingAnimPresent(), 80, 4 * _1s);
       if (appeared) {
         const gone = await until(() => !isLoadingAnimPresent(), 150, settleMs);
         if (!gone) return { ok: false, reason: 'settle-timeout' };
         invalidateListSnapshot();   /* 列表内容已刷新，旧全量快照作废 */
-        const settled = await waitListSettled({ tag, maxWaitMs: 20000 });
+        const settled = await waitListSettled({ tag, maxWaitMs: 20 * _1s });
         return settled.ok ? { ok: true } : { ok: false, reason: settled.reason };
       }
       warn(`  [${tag}] 第 ${attempt} 次点刷新未见 loading 动画`);
@@ -2285,21 +2285,21 @@
           log(`  第 ${round} 轮/本屏删除 ${picked.length} 个：` +
               picked.slice(0, 6).map(f => String(f).slice(0, 8)).join('、') + (picked.length > 6 ? '…' : ''));
 
-          if (!await clickDeleteButton(8000)) {
+          if (!await clickDeleteButton(8 * _1s)) {
             warn('  未找到顶栏删除按钮');
             out.result = 'delete-button-missing';
             break;
           }
-          if (!await confirmDeleteDialog(8000)) {
+          if (!await confirmDeleteDialog(8 * _1s)) {
             warn('  未找到删除确认按钮');
-            await until(() => !document.querySelector('.base-confirm-modal'), 100, 1200);
+            await until(() => !document.querySelector('.base-confirm-modal'), 100, 2 * _1s);
             out.result = 'confirm-missing';
             break;
           }
 
-          const st = await awaitRowsGone(picked, 25000);
+          const st = await awaitRowsGone(picked, 25 * _1s);
           log(`  本屏删除结果：${st}（${picked.length} 个）`);
-          await until(() => !document.querySelector('.base-confirm-modal'), 100, 1500);
+          await until(() => !document.querySelector('.base-confirm-modal'), 100, 2 * _1s);
 
           /* 3) 刷新列表 */
           const rf = await refreshListAndWait({ tag: tag + '-refresh' });
@@ -2385,7 +2385,7 @@
         url: FDM_BRIDGE + path,
         headers: data ? { 'Content-Type': 'application/json' } : {},
         data,
-        timeout: opts.timeout || 4000,
+        timeout: opts.timeout || (4 * _1s),
         onload: (r) => {
           try { resolve(JSON.parse((r && r.responseText) || '{}')); }
           catch { resolve(null); }
@@ -2434,7 +2434,7 @@
 
     let scan = opts.scan || null;
     if (!scan) {
-      try { scan = await scanAllRowsWithScroll({ tag: 'fdm-adopt', maxMs: opts.scanMs || 20000 }); }
+      try { scan = await scanAllRowsWithScroll({ tag: 'fdm-adopt', maxMs: opts.scanMs || 20 * _1s }); }
       catch (e) { warn('☁️ 认领扫描异常', e); }
     }
     if (!scan) return out;
@@ -2552,7 +2552,7 @@
     });
     if (out.tracked) {
       const names = unmatched.slice(0, 5).map(it => it.name || it.url).join('、');
-      log(`☁️ FDM 残留项：新增跟踪 ${out.tracked} 个（无下载记录，${Math.round(FDM_UNMATCHED_TTL_MS / 86400000)} 天后若列表仍无此文件才清理）：`
+      log(`☁️ FDM 残留项：新增跟踪 ${out.tracked} 个（无下载记录，${Math.round(FDM_UNMATCHED_TTL_MS / _1d)} 天后若列表仍无此文件才清理）：`
           + names + (unmatched.length > 5 ? '…' : ''));
     }
     if (!aged.length) { gmSet(GM_FDM_UNMATCHED, store); return out; }
@@ -2560,13 +2560,13 @@
     out.expired = aged.length;
     if (!isListLoaded()) { out.skipped = aged.length; gmSet(GM_FDM_UNMATCHED, store); return out; }
     /* 全表扫描比较重，限制频率 */
-    if (now - _fdmStaleScanAt < 10 * 60 * 1000) { out.skipped = aged.length; gmSet(GM_FDM_UNMATCHED, store); return out; }
+    if (now - _fdmStaleScanAt < 10 * _1m) { out.skipped = aged.length; gmSet(GM_FDM_UNMATCHED, store); return out; }
     _fdmStaleScanAt = now;
 
     let scan = (_listSnapshot && _listSnapshot.complete && _listSnapshot.scope === currentListScope())
       ? _listSnapshot : null;
     if (!scan) {
-      try { scan = await scanAllRowsWithScroll({ tag: 'fdm-stale', maxMs: 20000 }); } catch (e) { warn('☁️ 残留项扫描异常', e); }
+      try { scan = await scanAllRowsWithScroll({ tag: 'fdm-stale', maxMs: 20 * _1s }); } catch (e) { warn('☁️ 残留项扫描异常', e); }
     }
     if (!scan || scan.complete !== true) {
       log('☁️ FDM 残留项：列表未确认完整，本轮不清理');
@@ -2616,7 +2616,7 @@
     _fdmBusy = true;
     try {
       let res;
-      try { res = await fdmRequest('/pending', { timeout: opts.timeout || 4000 }); }
+      try { res = await fdmRequest('/pending', { timeout: opts.timeout || (4 * _1s) }); }
       catch (e) { return { ok: false, reason: 'bridge-unreachable', message: e.message }; }
 
       if (!res || res.ok !== true) return { ok: false, reason: 'bad-response' };
@@ -2644,7 +2644,7 @@
             _listSnapshot && _listSnapshot.complete && _listSnapshot.scope === currentListScope()
               ? _listSnapshot : null
           );
-          const adopt = await fdmAdoptByName(unmatched, { scanMs: opts.scanMs || 20000, scan: useScan });
+          const adopt = await fdmAdoptByName(unmatched, { scanMs: opts.scanMs || 20 * _1s, scan: useScan });
           if (adopt.plan.length) {
             for (const p of adopt.plan) plan.push(p);
             const taken = new Set(adopt.plan.map(p => p.item.url || p.item.name));
@@ -2722,9 +2722,9 @@
     if (r.ok) { _fdmFail = 0; _fdmNextAt = 0; return r; }
     if (r.reason === 'bridge-unreachable') {
       _fdmFail++;
-      const wait = Math.min(10 * 60 * 1000, 60 * 1000 * _fdmFail);
+      const wait = Math.min(10 * _1m, _1m * _fdmFail);
       _fdmNextAt = Date.now() + wait;
-      if (_fdmFail === 1) log(`☁️ 本地桥不可用（${r.message || 'unreachable'}），${Math.round(wait / 1000)}s 后再试`);
+      if (_fdmFail === 1) log(`☁️ 本地桥不可用（${r.message || 'unreachable'}），${Math.round(wait / _1s)}s 后再试`);
     }
     return r;
   }
@@ -2744,7 +2744,7 @@
       await until(() => {
         const i = row.querySelector('input.ant-checkbox-input');
         return !(i && i.checked) && !row.classList.contains('ant-table-row-selected');
-      }, 50, 800);
+      }, 50, _1s);
     }
     /* 再走表头：把已卸载行里的选中一并清掉。
      * Ant 表头语义：全选态点一次=清空；部分选中点一次=全选，必须再点一次取消。
@@ -2763,7 +2763,7 @@
     await until(() => {
       const h = document.querySelector('.ant-table-thead input.ant-checkbox-input');
       return h && !h.checked && !h.indeterminate;
-    }, 60, 3000);
+    }, 60, 3 * _1s);
   }
 
   /* 是否还有任何勾选（表头 checked/indeterminate 能覆盖已卸载行） */
@@ -2773,7 +2773,7 @@
     return !!document.querySelector('tr.ant-table-row-selected');
   }
 
-  async function clickDeleteButton(timeout = 6000) {
+  async function clickDeleteButton(timeout = 6 * _1s) {
     const match = (el) => {
       if (!isVisible(el)) return false;
       const txt = (el.textContent || '').replace(/\s+/g, '');
@@ -2797,7 +2797,7 @@
     return true;
   }
 
-  async function confirmDeleteDialog(timeout = 6000) {
+  async function confirmDeleteDialog(timeout = 6 * _1s) {
     const btn = await until(() => {
       const modal =
             document.querySelector('.base-confirm-modal .ant-modal') ||
@@ -2864,7 +2864,7 @@
     const nextStore = {};
     for (const [fid, st] of Object.entries(store)) {
       if (!st || typeof st !== 'object') continue;
-      if (now - Number(st.first || 0) > 30 * 24 * 3600 * 1000) continue;   /* 过期登记丢弃 */
+      if (now - Number(st.first || 0) > 30 * _1d) continue;   /* 过期登记丢弃 */
       if (String(st.scope || '') === scope) continue;
       nextStore[fid] = st;
     }
@@ -2882,14 +2882,14 @@
     gmSet(GM_DL_MISSING, nextStore);
     if (fresh.length) {
       out.pendingVerify = fresh.length;
-      log(`  记录清理：${fresh.length} 条本轮首次确认不在列表，先保留；下一轮（≥${Math.round(MISSING_MIN_GAP_MS / 60000)} 分钟）复核仍缺失才清`);
+      log(`  记录清理：${fresh.length} 条本轮首次确认不在列表，先保留；下一轮（≥${Math.round(MISSING_MIN_GAP_MS / _1m)} 分钟）复核仍缺失才清`);
     }
     if (!confirmed.length) return out;
 
     /* 抽样复核（只用于"发现反例"）：找到任何一条就整批不清 */
     const sample = confirmed[0];
     const row = await scrollRowIntoView(sample, {
-      maxMs: Number(opts.verifyMs) > 0 ? Number(opts.verifyMs) : 15000,
+      maxMs: Number(opts.verifyMs) > 0 ? Number(opts.verifyMs) : 15 * _1s,
     });
     if (row) {
       out.kept += confirmed.length;
@@ -2971,7 +2971,7 @@
     if (!scanTrust(scan)) {
       /* 首屏可能还没把行挂上（list 就绪 ≠ 行已渲染），重试一次再判断 */
       warn(`⚠️ [${tag}] 扫描结果可疑（文件 ${scan.count} / 数据行 ${scan.allCount} / 推断 ${scan.total}），等列表稳定后重试一次`);
-      await waitListSettled({ tag: tag + '-retry', maxWaitMs: 15000 }).catch(() => null);
+      await waitListSettled({ tag: tag + '-retry', maxWaitMs: 15 * _1s }).catch(() => null);
       await sleep(800, true);
       const again = await scanAllRowsWithScroll({ tag: tag + '-retry', maxMs: opts.scanMs });
       if (!again || again.allCount >= scan.allCount) scan = again || scan;
@@ -3085,7 +3085,7 @@
         return { ok: false, reason: 'refresh-' + rf.reason, files: del };
       }
       if (!rf.ok) warn(`⚠️ [${tag}] 刷新未确认（${rf.reason}），按当前列表继续`);
-      else await waitListSettled({ tag: tag + '-after-refresh', maxWaitMs: 20000 });
+      else await waitListSettled({ tag: tag + '-after-refresh', maxWaitMs: 20 * _1s });
 
       scan = await scanAllRowsWithScroll({ tag: tag + '-after', maxMs: opts.scanMs });
       if (!scanTrust(scan)) {
@@ -3113,7 +3113,7 @@
         if (!(ts > 0)) { left.push(`${nm}（下载记录无时间戳）`); continue; }
         const age = Date.now() - ts;
         if (age > DL_TTL) left.push(`${nm}（已超保留期却仍在列表：${allowDelete ? '删除未生效？' : '非转存目录，不自动删除'}）`);
-        else left.push(`${nm}（已下载 ${(age / 3600000).toFixed(1)}h，${Math.ceil((DL_TTL - age) / 3600000)}h 后清理）`);
+        else left.push(`${nm}（已下载 ${(age / _1h).toFixed(1)}h，${Math.ceil((DL_TTL - age) / _1h)}h 后清理）`);
       }
       if (left.length) {
         log(`★ [${tag}] 清理后仍在列表 ${left.length} 个：` + left.slice(0, 10).join('；') + (left.length > 10 ? '…' : ''));
@@ -3281,7 +3281,7 @@
               gateSet('cleanup', `扫描重试（${reason}）`);
               setStatus('列表未确认，正在重试...', 'running');
               warn(`⛩ 清理扫描未确认（${reason}）：2s 后重试一轮`);
-              await sleep(2000, true);
+              await sleep(2 * _1s, true);
               continue;
             }
             /* acg 唤起：清不干净就不动子任务、不下载，挂起等人工/下次重开 */
@@ -3351,19 +3351,19 @@
         if (dlFids.length) {
           log(`☁️ 下载已触发 ${dlFids.length} 个；FDM 完成后的云端删除交给后台轮询（不阻塞）`);
           if (!GATE.acg) {
-            setTimeout(() => { syncFdmFinishedDeletes({ force: true }).catch(() => {}); }, 5000);
+            setTimeout(() => { syncFdmFinishedDeletes({ force: true }).catch(() => {}); }, 5 * _1s);
           }
         }
 
         /* ---- 7. acg 唤起：执行关闭页面流程 ---- */
         if (GATE.acg) {
-          gateSet('closing', `下载已触发，${Math.round(CLOSE_DELAY_MS / 1000)}s 后关闭`);
-          setStatus(`下载已触发，${Math.round(CLOSE_DELAY_MS / 1000)}s 后关闭`, 'done');
+          gateSet('closing', `下载已触发，${Math.round(CLOSE_DELAY_MS / _1s)}s 后关闭`);
+          setStatus(`下载已触发，${Math.round(CLOSE_DELAY_MS / _1s)}s 后关闭`, 'done');
           setProgress('-');
           await sleep(CLOSE_DELAY_MS, true);
           warn('⛩ acg 唤起：关闭本页');
           try { window.close(); } catch {}
-          await sleep(1500, true);
+          await sleep(2 * _1s, true);
           gateSet('idle', 'close-blocked');
         } else {
           gateSet('idle', '下载完成');
@@ -3640,11 +3640,11 @@
       runPersonalController();
       /* 后台补删：FDM 完成时机不受页面控制（可能在关页后、或下次打开时才完成），
        * 所以靠定时轮询把已完成的云端副本删掉，全程不阻塞界面 */
-      setTimeout(() => { syncFdmFinishedDeletes().catch(() => {}); }, 5000);
+      setTimeout(() => { syncFdmFinishedDeletes().catch(() => {}); }, 5 * _1s);
       setInterval(() => { syncFdmFinishedDeletes().catch(() => {}); }, FDM_POLL_MS);
       /* 失败看门狗：FDM 报 HttpError（多为直链 412 过期）时，页面已经空闲，
        * 没有任何流程会再跑一轮，需要定时发现并重下 */
-      setTimeout(() => { fdmErrorWatchdog().catch(() => {}); }, 15000);
+      setTimeout(() => { fdmErrorWatchdog().catch(() => {}); }, 15 * _1s);
       setInterval(() => { fdmErrorWatchdog().catch(() => {}); }, FDM_ERR_POLL_MS);
     } else if (isSharePage()) {
       log('平台层就绪（分享页，等待桥接 mountPanel）v6.4.9');

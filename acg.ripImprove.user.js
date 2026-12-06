@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.8.3
+// @version      1.8.4
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -526,6 +526,15 @@ function loadDatas() {
     r.已下载 = parseDownloadedToList(r.已下载);
   }
   tracking = Object.keys(trackingItems).map(k => k.match(/^\/.*\/$/) ? new RegExp(k.replace(/^\/|\/$/g, '')) : k);
+  /* 推断缓存里不属于当前表格的规则一律清掉：改名/删除后残留的旧键
+   * 会让「匹配」/标题倒计时指向表格中不存在的条目。 */
+  if (bd.rows.length) {
+    let stale = false;
+    for (const k of Object.keys(inferredTimesCache)) {
+      if (!Object.prototype.hasOwnProperty.call(trackingItems, k)) { delete inferredTimesCache[k]; stale = true; }
+    }
+    if (stale) saveInferredCache();
+  }
   const lastData = getValue(LAST_KEY);
   if (lastData && typeof lastData === 'object' && !Array.isArray(lastData)) {
     last = idToHref(lastData.id);
@@ -1337,8 +1346,12 @@ async function autoReload() {
     items.sort((x, y) => getRemain(x, current)[2] - getRemain(y, current)[2]);
     items = items.filter(it => getRemain(it, current)[2] !== Infinity);
     if (!items.length) return null;
-    const idx = items.findIndex(([it]) => [lastDownload, `/${lastDownload}/`].includes(it));
-    return items[(idx + 1) % items.length];
+    /* 取"最近将到点"的一条，与「匹配」按钮的 nextAirAt 口径一致。
+     * 旧实现用 lastDownload 在按剩余时间排序的列表里取 (idx+1)%len，
+     * 但 lastDownload 只是规则名、没有周次信息；当它恰好是当天最后一档时，
+     * 会把当天尚未播出的条目全部跳过，直接跳到下星期的条目（与表格明显不符）。
+     * lastDownload 仅用于"上次下载"标记，不再参与倒计时选条。 */
+    return items[0];
   }
   loadDatas();
   inferredTimes = { ...inferredTimesCache, ...buildInferredTimesFromCurrentPage() };
@@ -1353,7 +1366,9 @@ async function autoReload() {
       loadDatas();
       while (downloadInProgress) await sleep(_1s);
       const more = await buildInferredTimes();
-      for (const k in more) inferredTimes[k] = more[k];
+      /* 整表替换而非增量叠加：规则被删/改名后，旧的推断键不能继续留在
+       * inferredTimes 里（否则倒计时可能命中表格中已不存在的条目）。 */
+      inferredTimes = { ...more };
       const current = computeCurrent();
       const item = findNext(current);
       if (item) { [next, nextTimeRaw, total] = getRemain(item, current); total = Math.abs(total - waitDuration); }

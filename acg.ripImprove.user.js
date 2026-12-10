@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.8.6
+// @version      1.8.7
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -264,7 +264,7 @@ function nextAirAt() {
 function updatePanelAutoTitles(dialog) {
   const btnUpdate = dialog && dialog.querySelector('#resetBangumiUpdate');
   if (btnUpdate) {
-    const base = '立即从 Bangumi 抓取更新，并把新条目刷新到表格';
+    const base = '立即从 Bangumi 抓取更新（新增在看条目，并回刷日期未解析的已有行）';
     const ts = Number(getUpdated().bangumi) || 0;
     if (!ts) btnUpdate.title = base + '\n下次自动更新：还没有同步记录';
     else {
@@ -1482,6 +1482,11 @@ function getBgmIdFromBGMID(text) {
   const m = plain.match(/^(\d+)(?:,|$)/);
   return m ? m[1] : '';
 }
+/* 年/开播为 0 / 0000 视为尚未解析，而不是"已确认为空"。 */
+function bgmDateLooksMissing(v) {
+  const s = String(v ?? '').trim();
+  return !s || /^0+$/.test(s);
+}
 function isDHHMM(v) { const n = Number(v); return Number.isInteger(n) && n >= 10000 && n <= 79959; }
 /** DHHMM 跨日显示：0:00~3:59 一律显示为前一日 24:00~27:59（幂等） */
 function formatDHHMM(v) {
@@ -2224,9 +2229,18 @@ function parseBangumiSubject(html, subjectId) {
     const text = (li.textContent || '').trim();
     if (!/开始/.test(text) && !/放送/.test(text)) continue;
     let m = text.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/);
-    if (!m) m = text.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
-    if (!m) m = text.match(/(\d{4})\/(\d{1,2})\/(\d{1,2})/);
-    if (m) { y = String(Number(m[1]) % 100).padStart(2, '0'); md = pad2(Number(m[2])) + pad2(Number(m[3])); break; }
+    let monthOnly = false;
+    if (!m) { m = text.match(/(\d{4})\s*年\s*(\d{1,2})\s*月/); monthOnly = !!m; }
+    if (!m) { m = text.match(/(\d{4})-(\d{1,2})-(\d{1,2})/); }
+    if (!m) { m = text.match(/(\d{4})\/(\d{1,2})\/(\d{1,2})/); }
+    if (!m) { m = text.match(/(\d{4})-(\d{1,2})(?!\d)/); monthOnly = !!m; }
+    if (!m) { m = text.match(/(\d{4})\/(\d{1,2})(?!\d)/); monthOnly = !!m; }
+    if (m) {
+      y = String(Number(m[1]) % 100).padStart(2, '0');
+      /* 只有年月时日补 00，例如 2027年1月 -> 0100；不再误落回 0000。 */
+      md = pad2(Number(m[2])) + (monthOnly ? '00' : pad2(Number(m[3])));
+      break;
+    }
   }
   const prg = doc.querySelectorAll('.prg_list li');
   for (const ep of prg) { if (ep.classList.contains('subtitle')) break; eps++; }
@@ -2361,8 +2375,8 @@ async function autoUpdateQuarter() {
     if (!bgmId) continue;
     const parsed = parseBGMID(r.BGMID);
     const missCN = !String(parsed.中文 ?? '').trim();
-    const missYear = !String(parsed.年 ?? '').trim();
-    const missKai = !String(parsed.开播 ?? '').trim();
+    const missYear = bgmDateLooksMissing(parsed.年);
+    const missKai = bgmDateLooksMissing(parsed.开播);
     const missMax = !String(parsed.最大 ?? '').trim();
     const missUrl = !String(r.BGMIDURL ?? '').trim() && !extractFirstUrl(r.BGMID);
     if (!(missCN || missYear || missKai || missMax || missUrl)) continue;
@@ -2376,6 +2390,37 @@ async function autoUpdateQuarter() {
     await sleep(_1s);
   }
   if (changed) setValue('bangumiData', bd);
+}
+/* 手动「更新」时回刷已有行的 Bangumi 元数据：
+ * 只处理年/开播仍是 0/0000 的条目，避免覆盖已经解析好的行。 */
+async function refreshExistingBgmInfo() {
+  const bd = getValue('bangumiData');
+  if (!bd || !Array.isArray(bd.rows)) return 0;
+  const seen = new Set();
+  const targets = [];
+  for (const r of bd.rows) {
+    const id = getBgmIdFromBGMID(r.BGMID);
+    if (!id || seen.has(id)) continue;
+    const parsed = parseBGMID(r.BGMID);
+    if (!bgmDateLooksMissing(parsed.年) && !bgmDateLooksMissing(parsed.开播)) continue;
+    seen.add(id);
+    targets.push({ row: r, id });
+  }
+  let changed = 0;
+  for (const { row, id } of targets) {
+    try {
+      const info = await fetchBangumiSubject(id);
+      const urlChanged = info.bgmUrl && String(row.BGMIDURL ?? '').trim() !== info.bgmUrl;
+      if (row.BGMID !== info.bgmText || urlChanged) {
+        row.BGMID = info.bgmText;
+        if (info.bgmUrl) row.BGMIDURL = info.bgmUrl;
+        changed++;
+      }
+    } catch (e) { console.error('[Bangumi] 已有条目元数据刷新失败', id, e); }
+    await sleep(_1s);
+  }
+  if (changed) setValue('bangumiData', bd);
+  return changed;
 }
 async function updateFromBangumiSubjectPage() {
   const m = window.location.href.match(/\/subject\/(\d+)/);
@@ -2981,7 +3026,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
       <button type="button" id="openBgmBtn">BGM</button>
       <button type="button" id="openBgmIdLinkBtn">链接</button>
       <button type="button" id="deleteSelectedBtn" style="color:#e88;">删除</button>
-      <button type="button" id="resetBangumiUpdate" title="立即从 Bangumi 抓取更新，并把新条目刷新到表格">更新</button>
+      <button type="button" id="resetBangumiUpdate" title="立即从 Bangumi 抓取更新（新增在看条目，并回刷日期未解析的已有行）">更新</button>
       <button type="button" id="resetInferredTimes" title="立即重新匹配调度时间，并刷新表格显示">匹配</button>
       <button type="button" id="openAiredResourceBtn" title="打开所有播出时间已过、且有资源链接的条目">已播出</button>
     </div></h2>
@@ -3836,8 +3881,9 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     try {
       setUpdated({ bangumi: 0 });
       await autoUpdateFromBangumi();
+      const refreshed = await refreshExistingBgmInfo();
       refreshDialogTableDisplay();
-      showToast('更新完成');
+      showToast(refreshed ? `更新完成（回刷 ${refreshed} 行元数据）` : '更新完成');
     } catch (e) {
       console.error('更新失败', e);
       showToast('更新失败：' + (e && e.message || e));

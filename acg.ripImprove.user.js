@@ -7201,17 +7201,76 @@ function bgHomeFindRow(subjectId) {
   return null;
 }
 
-function bgHomeWatchedCandidates(row) {
+/* 从 Bangumi 章节链接文本解析数字集号：
+ * 支持 1 / 01 / EP1 / Ep.1 / 第1话；以及 Ep0 / 第0话 / 先行集(按 0 处理)。 */
+function parseBgEpisodeLabel(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  let m = s.match(/^(?:EP(?:ISODE)?\.?\s*)?(\d+)$/i);
+  if (!m) m = s.match(/^第\s*(\d+)\s*[话話集]?$/);
+  if (m) return Number(m[1]);
+  if (/^(?:EP(?:ISODE)?\.?\s*0|第\s*0\s*[话話集]?)$/i.test(s) || /先行/.test(s)) return 0;
+  return null;
+}
+/* 读取 prg_list 中的集号序列（subtitle 之后的项不算）。 */
+function bgHomeEpisodeNumbers(listEl) {
+  const nums = [];
+  if (!listEl || typeof listEl.children === 'undefined') return nums;
+  for (const li of listEl.children) {
+    if (!(li instanceof Element)) continue;
+    if (li.classList.contains('subtitle')) break;
+    const a = li.querySelector('a');
+    if (!a) continue;
+    const label = (a.textContent || '').trim();
+    if (!label) continue;
+    const ep = parseBgEpisodeLabel(label);
+    if (ep == null || !Number.isFinite(ep)) continue;
+    nums.push(ep);
+  }
+  return nums;
+}
+/* 统一的 Bangumi 观看目标计算。
+ *  默认：相对本季，target = 下集 - 1（支持 Ep0 => 0）。
+ *  仅当页面首集 === 前季 + 1（如 13）时，认定为跨季连续编号，
+ *  才使用绝对目标 target = 下集 - 1 + 前季 = 总集 - 1。
+ *  下集=01 且无 Ep0 时不生成目标，避免误标整季。 */
+function bgHomeWatchedCandidates(row, epNums = []) {
   const next = Number(row && row.下集) || 0;
   const prev = Number(row && row.前季) || 0;
+  const nums = Array.isArray(epNums) ? epNums : [];
+  /* 首集用于判断是否跨季连续编号：Ep0 是先行集，不参与这个判断。 */
+  const positiveEps = nums.filter(n => Number.isFinite(n) && n > 0);
+  const firstEp = positiveEps.length ? positiveEps[0] : (nums.length ? nums[0] : null);
+  const hasEp0 = nums.includes(0);
   const rel = next - 1;
-  const abs = rel + prev;
+
+  let relOut = [], absOut = [], targets = [], mode = 'skip', reason = '';
+  const useAbs = prev > 0 && firstEp === prev + 1;
+
+  if (useAbs) {
+    const abs = rel + prev; // === 总集 - 1
+    if (abs >= firstEp) {
+      absOut = [abs]; targets = [abs]; mode = 'absolute';
+    } else {
+      reason = 'absolute-before-page-start';
+    }
+  } else if (rel > 0) {
+    relOut = [rel]; targets = [rel]; mode = 'relative';
+  } else if (rel === 0 && hasEp0) {
+    relOut = [0]; targets = [0]; mode = 'relative-ep0';
+  } else {
+    reason = next === 1 ? 'season-start' : 'invalid';
+  }
+
   return {
-    rel: rel > 0 ? [rel] : [],
-    abs: abs > 0 ? [abs] : [],
-    next,
-    prev,
+    rel: relOut, abs: absOut, targets, mode, reason,
+    prgTarget: targets.length ? targets[0] : 0,
+    next, prev, firstEp, hasEp0,
   };
+}
+function bgHomeCandInfo(c) {
+  if (!c) return '';
+  return `编号模式=${c.mode || 'skip'} 页面首集=${c.firstEp ?? '-'} Ep0=${c.hasEp0 ? '有' : '无'} 目标(相对)=${c.rel?.join('/') || '-'} 目标(绝对)=${c.abs?.join('/') || '-'} 提交目标=${c.targets?.length ? c.prgTarget : '-'}${c.reason ? ` 跳过原因=${c.reason}` : ''}`;
 }
 
 function bgHomeHover(el) {
@@ -7260,8 +7319,8 @@ function bgHomeFindEpisodeLink(listEl, targets) {
     if (!a) continue;
     const raw = (a.textContent || '').trim();
     if (!raw) continue;
-    const n = Number(raw);
-    if (Number.isFinite(n) && set.has(n)) return { el: a, ep: n };
+    const n = parseBgEpisodeLabel(raw);
+    if (n != null && set.has(n)) return { el: a, ep: n };
   }
   return null;
 }
@@ -7379,18 +7438,23 @@ function bgHomeCollectGrid(grid, idx = -1, total = -1) {
 
   const nextEp = Number(row.下集) || 0;
   const prevEp = Number(row.前季) || 0;
-  const { rel, abs } = bgHomeWatchedCandidates(row);
-  if (!rel.length && !abs.length) {
-    bgLog(tag, `id=${subjectId} 名称="${subjName}" 下集=${nextEp} 前季=${prevEp} → 无有效目标集数，跳过`);
-    return { need: false, status: 'skip', reason: 'no-valid-target', subjectId, subjName, nextEp, prevEp, tag };
-  }
-  const baseInfo = `id=${subjectId} 名称="${subjName}" 下集=${nextEp} 前季=${prevEp} 目标(相对)=${rel.join('/') || '-'} 目标(绝对)=${abs.join('/') || '-'}`;
 
   /* 同步读取：列表/输入框由页面渲染（调用方在收集前整页统一等过一次，不按行各等一遍） */
   const listEl = grid.querySelector('ul.prg_list');
   const prgInput =
         grid.querySelector('form[name="merge"] .prgText input[name="watchedeps"]') ||
         grid.querySelector('form[name="merge"] input[name="watchedeps"]');
+
+  /* 必须先拿到页面集号，才能判断"相对 / 绝对 / Ep0 / 新季起点跳过" */
+  const epNums = bgHomeEpisodeNumbers(listEl);
+  const cand = bgHomeWatchedCandidates(row, epNums);
+  const { abs, targets } = cand;
+  const candInfo = bgHomeCandInfo(cand);
+  if (!targets.length) {
+    bgLog(tag, `id=${subjectId} 名称="${subjName}" 下集=${nextEp} 前季=${prevEp} → 无有效目标集数，跳过（${candInfo}）`);
+    return { need: false, status: 'skip', reason: 'no-valid-target', subjectId, subjName, nextEp, prevEp, tag, candInfo };
+  }
+  const baseInfo = `id=${subjectId} 名称="${subjName}" 下集=${nextEp} 前季=${prevEp} ${candInfo}`;
 
   let hit = null;
   if (listEl && abs.length) {
@@ -7407,7 +7471,7 @@ function bgHomeCollectGrid(grid, idx = -1, total = -1) {
       : null;
     if (progressInput) {
       const cur = Number(progressInput.value);
-      const target = rel[0] ?? 0;
+      const target = cand.prgTarget;
       if (Number.isFinite(cur) && cur >= target) {
         bgLog(tag, baseInfo, `→ prg_list 未命中，回退 prgText 判定：已为 ${cur}，跳过`);
         return { need: false, status: 'skip', reason: 'already-synced', subjectId, subjName, cur, target, tag, baseInfo };
@@ -7417,13 +7481,13 @@ function bgHomeCollectGrid(grid, idx = -1, total = -1) {
 
   bgLog(tag, baseInfo,
         `→ 需更新：prg_list=${listEl ? `有（${listEl.querySelectorAll('li > a').length} 项）` : '无'}，prgText=${prgInput ? '有' : '无'}`);
-  return { need: true, grid, tag, subjectId, subjName, nextEp, prevEp, rel, abs, listEl, prgInput, hit, baseInfo };
+  return { need: true, grid, tag, subjectId, subjName, nextEp, prevEp, rel, abs, targets, prgTarget: cand.prgTarget, listEl, prgInput, hit, baseInfo };
 }
 
 /* ===== 阶段 2：执行更新 =====
  * 只对 need=true 的项调用；调用方负责在两次执行之间加延时。 */
 async function bgHomeExecuteGrid(item) {
-  const { grid, tag, subjectId, subjName, rel, abs, baseInfo } = item;
+  const { grid, tag, subjectId, subjName, abs, targets, prgTarget, baseInfo } = item;
 
   /* 收集到执行之间页面可能又渲染了一点：以执行时的 DOM 为准补一次 */
   let listEl = item.listEl || grid.querySelector('ul.prg_list');
@@ -7463,7 +7527,7 @@ async function bgHomeExecuteGrid(item) {
     bgLog(tag, baseInfo, `→ prg_list 不存在，直接使用 prgText 兜底`);
   }
 
-  if (!rel.length) { bgWarn(tag, baseInfo, `→ ❌ 兜底失败：无可用的相对集数`); return { status: 'fail', reason: 'no-relative-target', subjectId }; }
+  if (!targets || !targets.length) { bgWarn(tag, baseInfo, `→ ❌ 兜底失败：无可用目标集数`); return { status: 'fail', reason: 'no-target', subjectId }; }
 
   if (!prgInput) {
     bgLog(tag, baseInfo, `→ prgText 尚未出现，额外等待 2s…`);
@@ -7483,13 +7547,13 @@ async function bgHomeExecuteGrid(item) {
                               'form[name="merge"] input[name="submit"]');
   if (!submitBtn) { bgWarn(tag, baseInfo, `→ ❌ 兜底失败：未找到「更新」按钮`); return { status: 'fail', reason: 'no-submit-btn', subjectId }; }
 
-  const target = rel[0];
+  const target = prgTarget;
   prgInput.value = String(target);
   prgInput.dispatchEvent(new Event('input', { bubbles: true }));
   prgInput.dispatchEvent(new Event('change', { bubbles: true }));
-  bgLog(tag, baseInfo, `→ 使用 prgText 提交 watchedeps=${target}（本季相对）并点击「更新」`);
+  bgLog(tag, baseInfo, `→ 使用 prgText 提交 watchedeps=${target} 并点击「更新」`);
   submitBtn.click();
-  bgLog(tag, baseInfo, `→ ✅ 成功（方式=prgText，相对集数=${target}）`);
+  bgLog(tag, baseInfo, `→ ✅ 成功（方式=prgText，目标集数=${target}）`);
   return { status: 'ok', method: 'prgText', subjectId, ep: target };
 }
 async function bgSubjectProcess() {
@@ -7508,16 +7572,7 @@ async function bgSubjectProcess() {
   const row = bgHomeFindRow(subjectId);
   if (!row) { bgLog(tag, `名称="${subjName}" → 表格中无匹配，跳过`); return; }
 
-  const nextEp = Number(row.下集) || 0;
-  const prevEp = Number(row.前季) || 0;
-  const { rel, abs } = bgHomeWatchedCandidates(row);
-  if (!rel.length && !abs.length) {
-    bgLog(tag, `名称="${subjName}" 下集=${nextEp} 前季=${prevEp} → 无有效目标集数，跳过`);
-    return;
-  }
-  const baseInfo = `${tag} 名称="${subjName}" 下集=${nextEp} 前季=${prevEp} 目标(相对)=${rel.join('/') || '-'} 目标(绝对)=${abs.join('/') || '-'}`;
-
-  bgLog(baseInfo, `→ 并发等待 prg_list / prgText…`);
+  bgLog(tag, `→ 并发等待 prg_list / prgText…`);
   const { listEl, prgInput: prgInputInitial } = await bgHomeWaitListAndPrgText(
     () => document.querySelector('.subject_prg ul.prg_list'),
     () => document.querySelector('.panelProgress .prgText input[name="watchedeps"]') ||
@@ -7526,6 +7581,18 @@ async function bgSubjectProcess() {
     5000, 150, 800
   );
   let prgInput = prgInputInitial;
+
+  const nextEp = Number(row.下集) || 0;
+  const prevEp = Number(row.前季) || 0;
+  const epNums = bgHomeEpisodeNumbers(listEl);
+  const cand = bgHomeWatchedCandidates(row, epNums);
+  const { abs, targets } = cand;
+  const candInfo = bgHomeCandInfo(cand);
+  if (!targets.length) {
+    bgLog(tag, `名称="${subjName}" 下集=${nextEp} 前季=${prevEp} → 无有效目标集数，跳过（${candInfo}）`);
+    return;
+  }
+  const baseInfo = `${tag} 名称="${subjName}" 下集=${nextEp} 前季=${prevEp} ${candInfo}`;
 
   let hit = null;
   if (listEl && abs.length) {
@@ -7544,7 +7611,7 @@ async function bgSubjectProcess() {
           document.querySelector('form[name="merge"] input[name="watchedeps"]');
     if (progressInput) {
       const cur = Number(progressInput.value);
-      const target = rel[0] ?? 0;
+      const target = cand.prgTarget;
       if (Number.isFinite(cur) && cur >= target) {
         bgLog(baseInfo, `→ prg_list 未命中，回退 prgText 判定：已为 ${cur}，跳过`);
         return;
@@ -7570,7 +7637,7 @@ async function bgSubjectProcess() {
     bgLog(tag, baseInfo, `→ prg_list 不存在，直接使用 prgText 兜底`);
   }
 
-  if (!rel.length) { bgWarn(baseInfo, `→ ❌ 兜底失败：无可用的相对集数`); return; }
+  if (!targets || !targets.length) { bgWarn(baseInfo, `→ ❌ 兜底失败：无可用目标集数`); return; }
 
   if (!prgInput) {
     bgLog(baseInfo, `→ prgText 尚未出现，额外等待 2s…`);
@@ -7589,13 +7656,13 @@ async function bgSubjectProcess() {
   );
   if (!submitBtn) { bgWarn(baseInfo, `→ ❌ 兜底失败：未找到「更新」按钮`); return; }
 
-  const target = rel[0];
+  const target = cand.prgTarget;
   prgInput.value = String(target);
   prgInput.dispatchEvent(new Event('input', { bubbles: true }));
   prgInput.dispatchEvent(new Event('change', { bubbles: true }));
-  bgLog(baseInfo, `→ 使用 prgText 提交 watchedeps=${target}（本季相对）并点击「更新」`);
+  bgLog(baseInfo, `→ 使用 prgText 提交 watchedeps=${target} 并点击「更新」`);
   submitBtn.click();
-  bgLog(baseInfo, `→ ✅ 成功（方式=prgText，相对集数=${target}）`);
+  bgLog(baseInfo, `→ ✅ 成功（方式=prgText，目标集数=${target}）`);
 }
 async function runBangumiHomeAutoMark() {
   if (!isBangumiHomeHost()) return;

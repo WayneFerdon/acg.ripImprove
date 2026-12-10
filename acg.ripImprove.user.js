@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.8.9
+// @version      1.9.0
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -859,9 +859,26 @@ function pruneExcludes() {
   return removed;
 }
 
+/* 排除规则中未转义、且不在字符类内的 简/繁/日 自动兼容三者。
+ * 采用非捕获组，避免插入捕获组后改变用户正则里已有的 \1 等反向引用编号。
+ * 字符类（如 [简繁]）本身已是“任一”语义，保持原样；转义序列也保持原样。 */
+function expandExcludeLangChars(reSrc) {
+  let out = '';
+  let escaped = false;
+  let inClass = false;
+  for (const ch of String(reSrc ?? '')) {
+    if (escaped) { out += ch; escaped = false; continue; }
+    if (ch === '\\') { out += ch; escaped = true; continue; }
+    if (ch === '[') { inClass = true; out += ch; continue; }
+    if (ch === ']') { inClass = false; out += ch; continue; }
+    if (!inClass && (ch === '简' || ch === '繁' || ch === '日')) out += '(?:简|繁|日)';
+    else out += ch;
+  }
+  return out;
+}
 function normExcludeRule(rule) {
   if (rule._re === undefined || rule._re === null) {
-    try { rule._re = new RegExp(toSimp(rule.re), 'i'); } catch { rule._re = false; }
+    try { rule._re = new RegExp(expandExcludeLangChars(toSimp(rule.re)), 'i'); } catch { rule._re = false; }
   }
   return rule._re;
 }
@@ -3099,7 +3116,7 @@ function showEditDialog() {
 或 =SUM((@&gt;={8,10,12,14,16})*-1) 表示下集达到 8,10,12,14,16 时各提前 1 天，并累计。
 BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进入编辑，可分别填写文本与 URL。粘贴含链接的富文本时会自动拆到两个 input。
 开播列：输入 &lt;100 的数字视为月份，自动转换为该月 1 号（如 10 → 1001）。
-排除规则表（last.* 表下方）：日期列 MMDD、规则列正则，都可直接改；顶部空白行输入规则后回车即新增；清空规则或点行尾 × 即删除；回车或点别处生效，并立刻刷新页面配色与未查看边界。
+排除规则表（last.* 表下方）：日期列 MMDD、规则列正则，都可直接改；顶部空白行输入规则后回车即新增；清空规则或点行尾 × 即删除；回车或点别处生效，并立刻刷新页面配色与未查看边界。规则中的 简/繁/日 会自动互相兼容（匹配三者任一）。
 
 快捷键：
   Esc：退出编辑（编辑中则取消编辑，多行选中则恢复单选，未打开时打开面板）

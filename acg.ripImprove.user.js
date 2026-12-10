@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.8.8
+// @version      1.8.9
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -2291,9 +2291,21 @@ function waitForBgmInfoLine(subjectId, timeout = 8000, interval = 150) {
       [...host.querySelectorAll('a')].find(a => (a.textContent || '').trim().startsWith(subjectId + ','));
   }, timeout, interval);
 }
-/* 条目页是否已把该 subject 标为「在看」：secTab 中第 3 项（或文案为「在看」）带 selected/focus。 */
+/* 条目页是否已把该 subject 标为「在看」。
+ * 真实 subject 页结构：#panelInterestWrapper 下 .interest_now.do / .SidePanel.do-border /
+ * 已勾选的 #do（value=3）。部分页面/旧结构才有 .secTab 的 selected/focus。 */
 function bgmSubjectMarkedWatching(doc = document) {
-  const links = [...(doc && doc.querySelectorAll ? doc.querySelectorAll('.secTab li a') : [])];
+  if (!doc || !doc.querySelector) return false;
+  const panel = doc.querySelector('#panelInterestWrapper, .panelInterestWrapper');
+  if (panel) {
+    const nowEl = panel.querySelector('.interest_now');
+    if (nowEl) return nowEl.classList.contains('do') || /在看/.test((nowEl.textContent || '').trim());
+    const borderEl = panel.querySelector('.SidePanel[class*="-border"]');
+    if (borderEl) return borderEl.classList.contains('do-border');
+    const checked = panel.querySelector('.collectType input[name="interest"]:checked');
+    if (checked) return checked.id === 'do' || String(checked.value) === '3';
+  }
+  const links = [...doc.querySelectorAll('.secTab li a')];
   if (!links.length) return false;
   const a = links.find(x => /在看/.test((x.textContent || '').trim())) || links[2];
   if (!a) return false;

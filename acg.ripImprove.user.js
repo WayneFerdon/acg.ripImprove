@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.8.7
+// @version      1.8.8
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -2197,6 +2197,12 @@ function cleanBGMID(html) {
 
 /* ===== Bangumi 定时更新 ===== */
 function pad2(n) { return String(n).padStart(2, '0'); }
+/* 与 BangumiHotkey 的 padNumber 规则一致：不足两位补 0，超过两位取末两位。 */
+function bgmPadNumber(num, fill = 2) {
+  const s = String(num ?? '').trim();
+  if (!s || /^0+$/.test(s)) return '0'.repeat(fill);
+  return s.length > fill ? s.slice(-fill) : s.padStart(fill, '0');
+}
 function parseBangumiSubject(html, subjectId) {
   const doc = document.implementation.createHTMLDocument('');
   doc.documentElement.innerHTML = html;
@@ -2225,28 +2231,74 @@ function parseBangumiSubject(html, subjectId) {
     else { bgmName = textContent || titleAttr; bgmTrans = titleAttr && titleAttr !== bgmName ? titleAttr : ''; }
   }
   let y = '0', md = '0000', eps = 0;
+  /* 与 BangumiHotkey 统一：取“开始/放送”行的值节点，按 年|月|日|-|/ 拆分后各取末两位。
+   * 2027年1月 -> ["2027","1",""] -> 27 / 0100；2026-10-04 -> 26 / 1004。 */
   for (const li of infoItems) {
-    const text = (li.textContent || '').trim();
-    if (!/开始/.test(text) && !/放送/.test(text)) continue;
-    let m = text.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/);
-    let monthOnly = false;
-    if (!m) { m = text.match(/(\d{4})\s*年\s*(\d{1,2})\s*月/); monthOnly = !!m; }
-    if (!m) { m = text.match(/(\d{4})-(\d{1,2})-(\d{1,2})/); }
-    if (!m) { m = text.match(/(\d{4})\/(\d{1,2})\/(\d{1,2})/); }
-    if (!m) { m = text.match(/(\d{4})-(\d{1,2})(?!\d)/); monthOnly = !!m; }
-    if (!m) { m = text.match(/(\d{4})\/(\d{1,2})(?!\d)/); monthOnly = !!m; }
-    if (m) {
-      y = String(Number(m[1]) % 100).padStart(2, '0');
-      /* 只有年月时日补 00，例如 2027年1月 -> 0100；不再误落回 0000。 */
-      md = pad2(Number(m[2])) + (monthOnly ? '00' : pad2(Number(m[3])));
-      break;
-    }
+    const span = li.querySelector('span');
+    const label = span ? (span.textContent || '').trim() : '';
+    if (!/开始|放送/.test(label) && !/开始|放送/.test((li.textContent || '').trim())) continue;
+    const raw = (li.lastChild && (li.lastChild.textContent || li.lastChild.nodeValue)) || (li.textContent || '');
+    const start = String(raw).trim().split(/年|月|日|-|\//);
+    if (!/(^|\D)\d{4}(\D|$)/.test(start[0] || '')) continue;
+    y = bgmPadNumber(start[0]);
+    md = bgmPadNumber(start[1] ?? 0) + bgmPadNumber(start[2] ?? 0);
+    break;
   }
   const prg = doc.querySelectorAll('.prg_list li');
   for (const ep of prg) { if (ep.classList.contains('subtitle')) break; eps++; }
   const bgmText = `${subjectId},${bgmName},${bgmTrans},${y},${md},${eps}`;
   const bgmUrl = officialUrl || '';
-  return { bgmText, bgmUrl, bgmName, bgmTrans, y, md, eps, officialUrl };
+  return { id: subjectId, name: bgmName, trans: bgmTrans, bgmText, bgmUrl, bgmName, bgmTrans, y, md, eps, officialUrl };
+}
+/* ===== subject 页 BGMID 信息行（从 BangumiHotkey 迁移过来） ===== */
+const BGM_INFO_ATTR = 'data-acgrip-bgm-info';
+function bgmInfoTextOf(info) {
+  return `${info.id},${info.name || ''},${info.trans || ''},${info.y || '0'},${info.md || '0000'},${info.eps ?? 0}`;
+}
+function parseBgmInfoLine(text) {
+  const parts = String(text ?? '').trim().split(',');
+  if (parts.length < 6 || !/^\d+$/.test(parts[0].trim())) return null;
+  return {
+    id: parts[0].trim(), name: parts[1].trim(), trans: parts[2].trim(),
+    y: parts[3].trim() || '0', md: parts[4].trim() || '0000', eps: parts[5].trim() || '0',
+  };
+}
+/* 确保 .nameSingle 下只有一条信息行；若旧 BangumiHotkey 仍留有无标记的同格式行，直接接管。 */
+function upsertBgmInfoDisplay(info) {
+  const host = document.querySelector('.nameSingle');
+  if (!host) return null;
+  for (const a of [...host.querySelectorAll('a')]) {
+    if (!a.hasAttribute(BGM_INFO_ATTR) && /^\d+,/.test((a.textContent || '').trim())) a.remove();
+  }
+  let el = host.querySelector(`a[${BGM_INFO_ATTR}]`);
+  if (!el) {
+    el = document.createElement('a');
+    el.setAttribute(BGM_INFO_ATTR, '1');
+    host.appendChild(document.createElement('br'));
+    host.appendChild(el);
+  }
+  el.textContent = bgmInfoTextOf(info);
+  const url = String(info.bgmUrl || '').trim();
+  if (url) el.href = url;
+  else el.removeAttribute('href');
+  return el;
+}
+function waitForBgmInfoLine(subjectId, timeout = 8000, interval = 150) {
+  return bgHomeWaitForEl(() => {
+    const host = document.querySelector('.nameSingle');
+    if (!host) return null;
+    return host.querySelector(`a[${BGM_INFO_ATTR}]`) ||
+      [...host.querySelectorAll('a')].find(a => (a.textContent || '').trim().startsWith(subjectId + ','));
+  }, timeout, interval);
+}
+/* 条目页是否已把该 subject 标为「在看」：secTab 中第 3 项（或文案为「在看」）带 selected/focus。 */
+function bgmSubjectMarkedWatching(doc = document) {
+  const links = [...(doc && doc.querySelectorAll ? doc.querySelectorAll('.secTab li a') : [])];
+  if (!links.length) return false;
+  const a = links.find(x => /在看/.test((x.textContent || '').trim())) || links[2];
+  if (!a) return false;
+  return a.classList.contains('selected') || a.classList.contains('focus') ||
+    (a.parentElement && a.parentElement.classList.contains('selected'));
 }
 function rowIsEmpty(r) {
   if (!r) return true;
@@ -2427,29 +2479,59 @@ async function updateFromBangumiSubjectPage() {
   if (!m) return;
   const subjectId = m[1];
 
+  /* subject 页可能异步渲染：先等标题容器，再按统一规则解析并补上信息行。 */
+  await bgHomeWaitForEl(() => document.querySelector('.nameSingle'), 12000, 200);
   const info = parseBangumiSubject(document.documentElement.innerHTML, subjectId);
+  upsertBgmInfoDisplay(info);
+
+  /* 等待信息行就绪（兼容旧 BangumiHotkey 先插入的情况），以页面最终信息行为准回写。 */
+  const lineEl = await waitForBgmInfoLine(subjectId, 8000, 150);
+  const lineText = (lineEl && (lineEl.textContent || '').trim()) || info.bgmText;
+  const parsedLine = parseBgmInfoLine(lineText);
+  const bgmText = parsedLine ? lineText : info.bgmText;
+  const bgmUrl = (lineEl && lineEl.getAttribute('href')) || info.bgmUrl || '';
+  console.log('[SubjectPage] BGMID 信息行', subjectId, bgmText);
 
   const bd = getValue('bangumiData');
   if (!bd || !Array.isArray(bd.rows)) return;
 
   let changed = false;
+  let added = false;
   let rowCount = 0;
+  let target = null;
   for (const row of bd.rows) {
     const id = getBgmIdFromBGMID(row.BGMID);
     if (id !== subjectId) continue;
+    target = row;
     rowCount++;
-    if (row.BGMID !== info.bgmText || (row.BGMIDURL || '') !== (info.bgmUrl || '')) {
-      row.BGMID = info.bgmText;
-      if (info.bgmUrl) row.BGMIDURL = info.bgmUrl;
+    if (row.BGMID !== bgmText || (row.BGMIDURL || '') !== bgmUrl) {
+      row.BGMID = bgmText;
+      if (bgmUrl) row.BGMIDURL = bgmUrl;
       else delete row.BGMIDURL;
       changed = true;
     }
   }
 
+  /* 表格没有但该条目已标为「在看」：与首页在看模块一致，直接新增一行。 */
+  if (!target && bgmSubjectMarkedWatching(document)) {
+    if (bd.rows.length && rowIsEmpty(bd.rows[bd.rows.length - 1])) target = bd.rows[bd.rows.length - 1];
+    else { target = {}; bd.rows.push(target); }
+    Object.assign(target, {
+      下集: '01', 中文: '', 名称: '', 年: '', 开播: '', 放送: '', 最大: '', 初始: '', 前季: '', 更新: '',
+      BGMID: bgmText, 资源: '', 规则: '', 延周: '', 延日: '', 已下载: [],
+    });
+    if (bgmUrl) target.BGMIDURL = bgmUrl;
+    else delete target.BGMIDURL;
+    rowCount++; changed = true; added = true;
+    console.log('[SubjectPage] 新增在看条目', subjectId, bgmText);
+  } else if (!target) {
+    console.log('[SubjectPage] 表格无此行且未标为在看，跳过新增', subjectId);
+  }
+
   if (changed) {
     setValue('bangumiData', bd);
     console.log('[SubjectPage] 已更新 BGMID', subjectId, `(影响 ${rowCount} 行)`);
-    showToast(`已更新条目信息（${rowCount} 行）`);
+    showToast(added ? `已新增条目信息（${rowCount} 行）` : `已更新条目信息（${rowCount} 行）`);
   } else {
     console.log('[SubjectPage] 无需更新', subjectId);
   }

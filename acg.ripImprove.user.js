@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.10.2
+// @version      1.10.3
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -2962,6 +2962,7 @@ function showEditDialog() {
     #gmEditOverlay .u-main-table td:nth-child(10) input::placeholder,
     #gmEditOverlay .u-main-table td:nth-child(11) input::placeholder,
     #gmEditOverlay .u-main-table td:nth-child(12) input::placeholder,
+    #gmEditOverlay .u-main-table td:nth-child(13) input::placeholder,
     #gmEditOverlay .u-main-table td:nth-child(14) input::placeholder { color: #545454; }
 
     #gmEditOverlay, #gmEditOverlay * { color-scheme: dark; font-size: 12pt; }
@@ -5558,8 +5559,10 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
       const isEditing = yearInput._acgripCell && yearInput._acgripCell._editing;
       if (!isEditing) {
         const raw = String(row.年 ?? '').trim();
-        const effective = raw || String(parsed.年 ?? '').trim();
-        yearInput.value = normalizeYearDisplay(effective) || raw;
+        /* 只有用户自己填的年份写进 value；空值时留空，交给 placeholder 显示
+         * BGMID 解析出的默认年份——否则默认值会拿到正常值的亮色（#d4d4d4），
+         * 跟名称/中文/开播等默认格子的暗色不一致。 */
+        yearInput.value = raw ? (normalizeYearDisplay(raw) || raw) : '';
       }
     }
     const houInput = tr.querySelector('.u-hou');
@@ -6237,7 +6240,27 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     const tdYear = cE('td'); tdYear.className = 'u-cell';
     const yearInput = makeNumberInput('u-year', row, '年', () => { updateDerived(tr); scheduleRefresh(); });
     tdYear.appendChild(yearInput);
-    makeCell(tdYear, yearInput, tr); initCell(tdYear._acgripCell);
+    makeCell(tdYear, yearInput, tr);
+    const yearCell = tdYear._acgripCell;
+    /* 显示层把年份缩成两位（2027 -> 27），进编辑时换回原始值，避免把 27 当成用户输入。 */
+    const origYearEnter = yearCell._enterEdit.bind(yearCell);
+    yearCell._enterEdit = function (clearFirst) {
+      if (!this._editing && !clearFirst) {
+        yearInput.value = String(tr._row.年 ?? '');
+        if (yearInput.setSelectionRange) {
+          try { yearInput.setSelectionRange(yearInput.value.length, yearInput.value.length); } catch {}
+        }
+      }
+      return origYearEnter(clearFirst);
+    };
+    /* 取消编辑后 value 里是原始值（2027），补一次派生刷新恢复两位显示。 */
+    const origYearExit = yearCell._exitEdit.bind(yearCell);
+    yearCell._exitEdit = function (commit) {
+      const wasEditing = this._editing;
+      origYearExit(commit);
+      if (wasEditing && !commit) updateDerived(tr);
+    };
+    initCell(yearCell);
 
     /* 12. 开播 */
     const tdKai = cE('td'); tdKai.className = 'u-cell';

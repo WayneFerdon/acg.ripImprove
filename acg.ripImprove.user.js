@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.9.4
+// @version      1.10.0
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -1165,6 +1165,242 @@ function findOldestUnviewedHref(rows) {
   return best;
 }
 
+/* ===== 未匹配的手动下载种子：最近 10 条 + 规则添加候选 ===== */
+const UNMATCHED_SEED_KEY = 'acgrip_manual_unmatched_seeds';
+const UNMATCHED_SEED_MAX = 10;
+function loadUnmatchedSeeds() {
+  try {
+    const raw = getValue(UNMATCHED_SEED_KEY);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(s => s && typeof s === 'object').slice(0, UNMATCHED_SEED_MAX);
+  } catch { return []; }
+}
+function saveUnmatchedSeeds(list) {
+  setValue(UNMATCHED_SEED_KEY, (Array.isArray(list) ? list : []).slice(0, UNMATCHED_SEED_MAX));
+}
+function recordUnmatchedSeed(seed) {
+  if (!seed || !seed.href) return;
+  const list = loadUnmatchedSeeds().filter(s => s.href !== seed.href);
+  list.unshift(seed);
+  saveUnmatchedSeeds(list);
+}
+function collectUnmatchedSeedFromItem(item, title, href) {
+  if (!item || !title || !href) return null;
+  const id = (String(href).match(/\/t\/(\d+)/) || [])[1] || '';
+  const timeEl = item.querySelector('time[datetime]');
+  const dt = timeEl ? Number(timeEl.getAttribute('datetime')) * 1000 : 0;
+  const dhhmm = dt && !isNaN(dt) ? (timeToDHHMM(dt) || 0) : 0;
+  return { id, href, title, datetime: dt || 0, dhhmm, ts: Date.now() };
+}
+function nameIsDistinct(s) {
+  const v = String(s ?? '').trim();
+  if (!v) return false;
+  const cjk = (v.match(/[\u4e00-\u9fff]/g) || []).length;
+  return cjk >= 2 || v.length >= 4;
+}
+function findUnmatchedCandidateRows(seed) {
+  if (!seed || !seed.title) return [];
+  const bd = getValue('bangumiData');
+  const rows = (bd && Array.isArray(bd.rows)) ? bd.rows : [];
+  const title = toSimp(String(seed.title).replace(/\s+/g, ' ').trim());
+  const out = [];
+  for (const row of rows) {
+    if (!row || rowIsEmpty(row)) continue;
+    const parsed = parseBGMID(row.BGMID);
+    const name = String(effective(row, '名称', parsed) ?? '').trim();
+    const cn = String(effective(row, '中文', parsed) ?? '').trim();
+    const hit = [name, cn].some(n => nameIsDistinct(n) && title.includes(toSimp(n)));
+    if (!hit) continue;
+    out.push({ row, name, cn, rule: String(row.规则 ?? '').trim() });
+  }
+  return out;
+}
+function seedToRulePattern(title) {
+  return '/' + titleToExcludePattern(String(title ?? '').replace(/\s+/g, ' ').trim()) + '/';
+}
+/* ===== 未匹配种子：规则添加弹窗 ===== */
+let _unmatchedDialogCleanup = null;
+function closeUnmatchedDialog() {
+  try { if (_unmatchedDialogCleanup) _unmatchedDialogCleanup(); } catch {}
+  _unmatchedDialogCleanup = null;
+}
+function makeUnmatchedDialog(titleText, subtitleText) {
+  closeUnmatchedDialog();
+  const ov = cE('div');
+  ov.id = 'acgrip-unmatched-dialog';
+  ov.style.cssText = 'position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,0.55);display:flex;align-items:flex-start;justify-content:center;padding:40px 12px;box-sizing:border-box;color:#d4d4d4;font-family:system-ui,sans-serif;font-size:13px;';
+  const box = cE('div');
+  box.style.cssText = 'width:min(760px,calc(100vw - 24px));max-height:calc(100vh - 80px);overflow:auto;background:#1e1e1e;border:1px solid #4a9eff;border-radius:8px;box-shadow:0 8px 30px rgba(0,0,0,0.65);padding:14px 16px;box-sizing:border-box;';
+  const h = cE('div');
+  h.textContent = titleText;
+  h.style.cssText = 'font-size:15px;font-weight:bold;margin-bottom:8px;color:#fff;';
+  const sub = cE('div');
+  sub.textContent = subtitleText || '';
+  sub.style.cssText = 'color:#9ac;white-space:pre-wrap;word-break:break-all;margin-bottom:10px;';
+  box.append(h, sub);
+  ov.appendChild(box);
+  const esc = (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+    closeUnmatchedDialog();
+  };
+  window.addEventListener('keydown', esc, true);
+  ov.addEventListener('mousedown', (e) => { if (e.target === ov) closeUnmatchedDialog(); });
+  _unmatchedDialogCleanup = () => {
+    window.removeEventListener('keydown', esc, true);
+    if (ov.parentNode) ov.parentNode.removeChild(ov);
+    _unmatchedDialogCleanup = null;
+  };
+  document.body.appendChild(ov);
+  return { ov, box };
+}
+function makeUnmatchedButton(text, onClick, color) {
+  const b = cE('button');
+  b.type = 'button';
+  b.textContent = text;
+  b.style.cssText = `background:#2d2d2d;color:${color || '#d4d4d4'};border:1px solid #555;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:13px;`;
+  b.addEventListener('click', onClick);
+  return b;
+}
+function findBdRowForOverlayRow(row) {
+  const bd = getValue('bangumiData');
+  const rows = (bd && Array.isArray(bd.rows)) ? bd.rows : [];
+  if (rows.includes(row)) return row;
+  const rule = String((row && row.规则) ?? '').trim();
+  if (rule) {
+    const hit = rows.find(r => String((r && r.规则) ?? '').trim() === rule);
+    if (hit) return hit;
+  }
+  const bgm = String((row && row.BGMID) ?? '').trim();
+  const p = parseBGMID(bgm);
+  const nm = String(effective(row, '名称', p) ?? '').trim();
+  const cn = String(effective(row, '中文', p) ?? '').trim();
+  return rows.find(r => {
+    if (!r) return false;
+    const rp = parseBGMID(r.BGMID);
+    const rbgm = String(r.BGMID ?? '').trim();
+    return (bgm && rbgm === bgm) ||
+      (nm && String(effective(r, '名称', rp) ?? '').trim() === nm) ||
+      (cn && String(effective(r, '中文', rp) ?? '').trim() === cn);
+  }) || null;
+}
+function isValidRuleText(text) {
+  const s = String(text ?? '').trim();
+  if (!s) return false;
+  try {
+    const src = (s.startsWith('/') && s.endsWith('/') && s.length >= 2) ? s.slice(1, -1) : s;
+    new RegExp(src);
+    return true;
+  } catch { return false; }
+}
+function applyUnmatchedRule(seed, overlayRow, ruleText, candidates) {
+  const rule = String(ruleText ?? '').trim();
+  if (!rule || !isValidRuleText(rule)) { showToast('规则不是有效正则'); return false; }
+  const target = findBdRowForOverlayRow(overlayRow);
+  if (!target) { showToast('未找到对应表格行'); return false; }
+  const bd = getValue('bangumiData') ?? { rows: [], delay: { rows: [] } };
+  target.规则 = rule;
+  if (seed.dhhmm) target.资源 = String(seed.dhhmm);
+  const ids = parseDownloadedToList([...(Array.isArray(target.已下载) ? target.已下载 : parseDownloadedToList(target.已下载)), seed.href]);
+  target.已下载 = ids;
+  const hrefs = ids.map(n => '/t/' + n);
+  const m = rule.match(/^\/([\s\S]*)\/$/);
+  const keyNoSlash = m ? m[1] : rule, keyWithSlash = m ? rule : '/' + rule + '/';
+  downloaded[keyNoSlash] = hrefs.slice();
+  downloaded[keyWithSlash] = hrefs.slice();
+  setValue('bangumiData', bd);
+  loadDatas();
+  saveBangumiData();
+  syncNextEpisode(rule, seed.title);
+  lastDownload = rule; saveLastData();
+  onHandleItems(setDisplayHighlight);
+  try {
+    if (_gmEditOverlay && _gmEditOverlay.isConnected && typeof _gmEditOverlay._refreshUnifiedTable === 'function') {
+      _gmEditOverlay._refreshUnifiedTable();
+      /* refreshDialogTableDisplay 只补新行；已存在的行需直接同步业务字段。 */
+      for (const tr of _gmEditOverlay.querySelectorAll('#unifiedTableHost tbody tr')) {
+        if (!tr._row || (tr._row !== overlayRow && findBdRowForOverlayRow(tr._row) !== target)) continue;
+        tr._row.规则 = target.规则;
+        tr._row.资源 = target.资源;
+        tr._row.下集 = target.下集;
+        tr._row.已下载 = target.已下载.slice();
+        const resInput = tr.querySelector('.u-res'); if (resInput) resInput.value = String(target.资源 ?? '');
+        const ruleInput = tr.querySelector('.u-rule'); if (ruleInput) ruleInput.value = String(target.规则 ?? '');
+        const nextInput = tr.querySelector('.u-next'); if (nextInput) nextInput.value = pad2Display(target.下集);
+        if (typeof tr._updateDerived === 'function') tr._updateDerived();
+      }
+    }
+  } catch {}
+  /* 同一弹窗里其它候选卡片可能引用同一个规则输入，提交后不再重复处理。 */
+  if (Array.isArray(candidates)) candidates.length = 0;
+  showToast(`已添加规则：${rule}`);
+  return true;
+}
+function openUnmatchedRuleDialog(seed, candidates, onDone) {
+  if (!seed) return;
+  if (!candidates || !candidates.length) { showToast('没有匹配到可添加的条目'); return; }
+  const { box } = makeUnmatchedDialog('添加未匹配种子到条目', `种子名称：${seed.title}`);
+  const hint = cE('div');
+  hint.textContent = '规则默认不生成集数捕获组；如需自动更新下集，请在下方编辑框中手动添加（例如把数字段改成 (\\d+)）。';
+  hint.style.cssText = 'color:#ffc000;margin-bottom:10px;line-height:1.5;';
+  box.appendChild(hint);
+  for (const cand of candidates) {
+    const card = cE('div');
+    card.style.cssText = 'border:1px solid #3a3a3a;background:#242424;border-radius:6px;padding:8px 10px;margin:8px 0;';
+    const info = cE('div');
+    info.style.cssText = 'line-height:1.6;margin-bottom:6px;word-break:break-all;';
+    info.innerHTML = `原始名称：<b>${escapeHtml(cand.name || '-')}</b><br>中文：<b>${escapeHtml(cand.cn || '-')}</b><br>条目当前正则：<span style="color:#9ac">${escapeHtml(cand.rule || '(空)')}</span>`;
+    const label = cE('div');
+    label.textContent = '需要添加的正则：';
+    label.style.cssText = 'margin:6px 0 3px;color:#cfcfcf;';
+    const input = cE('input');
+    input.type = 'text';
+    input.value = seedToRulePattern(seed.title);
+    input.style.cssText = 'width:100%;box-sizing:border-box;background:#252525;color:#d4d4d4;border:1px solid #555;border-radius:4px;padding:5px 7px;font-family:monospace;';
+    const btn = makeUnmatchedButton('添加', () => {
+      if (!isValidRuleText(input.value)) { input.style.borderColor = '#e06c75'; showToast('规则不是有效正则'); return; }
+      if (applyUnmatchedRule(seed, cand.row, input.value, candidates)) {
+        closeUnmatchedDialog();
+        if (typeof onDone === 'function') onDone();
+      }
+    }, '#8c8');
+    btn.style.marginTop = '6px';
+    card.append(info, label, input, btn);
+    box.appendChild(card);
+  }
+  const cancel = makeUnmatchedButton('取消', closeUnmatchedDialog, '#e88');
+  cancel.style.marginTop = '6px';
+  box.appendChild(cancel);
+}
+function openUnmatchedSeedPicker(row, onDone) {
+  const seeds = loadUnmatchedSeeds();
+  if (!seeds.length) { showToast('暂无最近未匹配种子'); return; }
+  const { box } = makeUnmatchedDialog('选择最近未匹配的种子', '点击一条后进入规则确认界面。');
+  for (const seed of seeds) {
+    const item = cE('div');
+    item.style.cssText = 'border:1px solid #3a3a3a;background:#242424;border-radius:6px;padding:8px 10px;margin:8px 0;cursor:pointer;word-break:break-all;';
+    item.innerHTML = `<span style="color:#9ac">${escapeHtml(seed.id || '-')}</span>　${escapeHtml(seed.title || '')}`;
+    item.addEventListener('click', () => {
+      closeUnmatchedDialog();
+      const matched = findUnmatchedCandidateRows(seed);
+      let candidates = matched.filter(c => c.row === row || findBdRowForOverlayRow(c.row) === findBdRowForOverlayRow(row));
+      if (!candidates.length) {
+        const parsed = parseBGMID(row && row.BGMID);
+        candidates = [{
+          row,
+          name: String(effective(row, '名称', parsed) ?? '').trim(),
+          cn: String(effective(row, '中文', parsed) ?? '').trim(),
+          rule: String((row && row.规则) ?? '').trim(),
+        }];
+      }
+      openUnmatchedRuleDialog(seed, candidates, onDone);
+    });
+    box.appendChild(item);
+  }
+  const cancel = makeUnmatchedButton('取消', closeUnmatchedDialog, '#e88');
+  cancel.style.marginTop = '6px';
+  box.appendChild(cancel);
+}
 /* ===== 手动点击下载 ===== */
 document.addEventListener('click', function (e) {
   const a = e.target.closest('a');
@@ -1204,6 +1440,15 @@ document.addEventListener('click', function (e) {
         const dhhmm = timeToDHHMM(dt);
         if (dhhmm) { trackingItems[key] = dhhmm; saveBangumiData(); loadDatas(); }
       }
+    }
+  }
+  if (!found) {
+    const plainTitle = String(titleLink.textContent || '').replace(/\s+/g, ' ').trim();
+    const seed = collectUnmatchedSeedFromItem(item, plainTitle, href);
+    if (seed) {
+      recordUnmatchedSeed(seed);
+      const candidates = findUnmatchedCandidateRows(seed);
+      if (candidates.length) openUnmatchedRuleDialog(seed, candidates);
     }
   }
   onHandleItems(setDisplayHighlight);
@@ -4046,6 +4291,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
       scheduleRefresh();
     } catch (e) { console.error('刷新表格显示失败', e); }
   }
+  overlay._refreshUnifiedTable = refreshDialogTableDisplay;
 
   let _updatingFromBangumi = false;
   dialog.querySelector('#resetBangumiUpdate').addEventListener('click', async () => {
@@ -5608,7 +5854,10 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     ruleInput.value = row.规则 || '';
     const doneBtn = cE('button');
     doneBtn.type = 'button'; doneBtn.className = 'u-res-edit-btn'; doneBtn.textContent = '✓'; doneBtn.style.color = '#8c8';
-    editLayer.append(resInput, ruleInput, doneBtn);
+    const plusBtn = cE('button');
+    plusBtn.type = 'button'; plusBtn.className = 'u-res-edit-btn'; plusBtn.textContent = '+'; plusBtn.style.color = '#66c6ff';
+    plusBtn.title = '从最近未匹配的手动下载种子添加规则';
+    editLayer.append(resInput, ruleInput, doneBtn, plusBtn);
     tdCombined.append(displayLayer, editLayer);
 
     const enterEdit = () => {
@@ -5711,6 +5960,15 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
 
     editBtn.addEventListener('click', (e) => { e.stopPropagation(); resCell._enterEdit(false); });
     doneBtn.addEventListener('click', () => { resCell._exitEdit(true); try { tdCombined.focus(); } catch {} });
+    plusBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openUnmatchedSeedPicker(tr._row, () => {
+        resInput.value = String(tr._row.资源 ?? '');
+        ruleInput.value = String(tr._row.规则 ?? '');
+        updateDerived(tr);
+        scheduleDraftSave();
+      });
+    });
 
     initCell(resCell);
     initCell(ruleCell);

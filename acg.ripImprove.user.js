@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.9.3
+// @version      1.9.4
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -1686,9 +1686,23 @@ function normalizeKai(kai) {
   const n = Number(kai) || 0;
   if (n <= 0) return 0;
   /* <100 视为月份，补为 MM00（10 -> 1000）；<1000 视为 MDD，补为 0MDD（515 -> 0515）。 */
-  if (n < 100) return n * 100;
+  if (n < 100) return String(n * 100).padStart(4, '0');
   if (n < 1000) return String(n).padStart(4, '0');
   return n;
+}
+/* 年份显示：20XX / 19XX 只显示末两位，单双位补 0 到两位。 */
+function normalizeYearDisplay(v) {
+  const s = String(v ?? '').trim();
+  if (!s) return '';
+  if (/^(?:19|20)\d{2}$/.test(s)) return s.slice(2);
+  if (/^\d{1,2}$/.test(s)) return s.padStart(2, '0');
+  return s;
+}
+/* 放送显示：不足四位前补 0。 */
+function normalizeHouDisplay(v) {
+  const s = String(v ?? '').trim();
+  if (!/^\d+$/.test(s)) return s;
+  return s.padStart(4, '0');
 }
 function pad2Display(v) {
   const s = String(v ?? '').trim();
@@ -2306,6 +2320,8 @@ function parseBangumiSubject(html, subjectId) {
     if (!/(^|\D)\d{4}(\D|$)/.test(start[0] || '')) continue;
     y = bgmPadNumber(start[0]);
     md = bgmPadNumber(start[1] ?? 0) + bgmPadNumber(start[2] ?? 0);
+    /* MM00 存紧凑月份值（0100 -> 1、1000 -> 10）；显示层再补回 MM00。 */
+    if (!(md % 100)) md = Math.floor(md / 100);
     break;
   }
   const prg = doc.querySelectorAll('.prg_list li');
@@ -2317,7 +2333,9 @@ function parseBangumiSubject(html, subjectId) {
 /* ===== subject 页 BGMID 信息行（从 BangumiHotkey 迁移过来） ===== */
 const BGM_INFO_ATTR = 'data-acgrip-bgm-info';
 function bgmInfoTextOf(info) {
-  return `${info.id},${info.name || ''},${info.trans || ''},${info.y || ''},${info.md || ''},${info.eps ?? ''}`;
+  /* 解析层存紧凑月份值（1 / 10），显示层统一补回 0100 / 1000。 */
+  const md = normalizeKai(info.md ?? 0);
+  return `${info.id},${info.name || ''},${info.trans || ''},${info.y || '0'},${md || 0},${info.eps ?? 0}`;
 }
 function parseBgmInfoLine(text) {
   const parts = String(text ?? '').trim().split(',');
@@ -3162,7 +3180,7 @@ function showEditDialog() {
 延日列：支持算式与函数，@ 表示当前下集数字。如 @*2、@+7、@-5；
 或 =SUM((@&gt;={8,10,12,14,16})*-1) 表示下集达到 8,10,12,14,16 时各提前 1 天，并累计。
 BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进入编辑，可分别填写文本与 URL。粘贴含链接的富文本时会自动拆到两个 input。
-开播列：输入 &lt;100 的数字视为月份，补为 MM00（如 10 → 1000）；输入 &lt;1000 的 3 位数补为 0MDD（如 515 → 0515）。只有月份（%100=0）的格子高亮。
+年列：20XX/19XX 显示为 XX（补 0 到两位）。开播列：输入 &lt;100 的数字视为月份，补为 MM00（如 10 → 1000）；输入 &lt;1000 的 3 位数补为 0MDD（如 515 → 0515）。只有月份（%100=0）的格子高亮。放送列：不足 4 位前补 0（如 200 → 0200）。
 排除规则表（last.* 表下方）：日期列 MMDD、规则列正则，都可直接改；顶部空白行输入规则后回车即新增；清空规则或点行尾 × 即删除；回车或点别处生效，并立刻刷新页面配色与未查看边界。规则中的 简/繁/日 会自动互相兼容（匹配三者任一）。
 
 快捷键：
@@ -5261,8 +5279,8 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
   function updateDerived(tr) {
     const row = tr._row, parsed = parseBGMID(row.BGMID);
     const ph = (cls, v) => { const el = tr.querySelector('.' + cls); if (el) el.placeholder = v || ''; };
-    ph('u-name', parsed.名称); ph('u-cn', parsed.中文); ph('u-year', parsed.年);
-    ph('u-kai', parsed.开播); ph('u-max', parsed.最大);
+    ph('u-name', parsed.名称); ph('u-cn', parsed.中文); ph('u-year', normalizeYearDisplay(parsed.年));
+    ph('u-kai', normalizeKai(parsed.开播 ?? 0) || ''); ph('u-max', parsed.最大);
 
     const nextInput = tr.querySelector('.u-next');
     if (nextInput) {
@@ -5277,11 +5295,31 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
         const num = Number(raw);
         if (raw && Number.isFinite(num) && num > 0 && num < 1000) kaiInput.value = String(normalizeKai(num));
         else kaiInput.value = raw;
-        /* 只有月份（%100=0）或 <100 的输入视为日期不完整，高亮提醒。 */
-        const shown = Number(kaiInput.value);
+        /* 默认值（BGMID 解析出的开播）也按同一口径显示与高亮：
+         * 输入值优先，空值时用解析值。 */
+        const effectiveRaw = raw || String(parsed.开播 ?? '').trim();
+        const effectiveNum = Number(effectiveRaw);
+        const effectiveShown = effectiveRaw && Number.isFinite(effectiveNum) && effectiveNum > 0 && effectiveNum < 1000
+          ? Number(normalizeKai(effectiveNum))
+          : Number(kaiInput.value || effectiveRaw);
         const tdKai = kaiInput.closest('td');
-        if (tdKai) tdKai.classList.toggle('hl-warn', Number.isFinite(shown) && shown > 0 && shown % 100 === 0);
+        if (tdKai) tdKai.classList.toggle('hl-warn', Number.isFinite(effectiveShown) && effectiveShown > 0 && effectiveShown % 100 === 0);
       }
+    }
+
+    const yearInput = tr.querySelector('.u-year');
+    if (yearInput) {
+      const isEditing = yearInput._acgripCell && yearInput._acgripCell._editing;
+      if (!isEditing) {
+        const raw = String(row.年 ?? '').trim();
+        const effective = raw || String(parsed.年 ?? '').trim();
+        yearInput.value = normalizeYearDisplay(effective) || raw;
+      }
+    }
+    const houInput = tr.querySelector('.u-hou');
+    if (houInput) {
+      const isEditing = houInput._acgripCell && houInput._acgripCell._editing;
+      if (!isEditing) houInput.value = normalizeHouDisplay(row.放送 ?? '');
     }
 
     const dlInput = tr.querySelector('.u-downloaded');
@@ -6370,7 +6408,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     const isEnd = max > 1 && next + 1 > max;
     if (isEnd && els.next) els.next.classList.add('hl-end');
     if (hou > 2359) { if (els.hou) els.hou.classList.add('hl-warn'); if (els.air) els.air.classList.add('hl-warn'); }
-    const kaiRaw = String(row.开播 ?? '').trim();
+    const kaiRaw = String(row.开播 ?? '').trim() || String(effective(row, '开播', parsed) ?? '').trim();
     const kaiRawNum = Number(kaiRaw);
     const kaiNorm = Number(normalizeKai(kaiRawNum));
     /* 只有月份（1000、1200…）或 <100 的输入（归一化后同样 %100=0）都高亮。 */

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.9.2
+// @version      1.9.3
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -1685,7 +1685,9 @@ function getResourceDisplayInfo(row) {
 function normalizeKai(kai) {
   const n = Number(kai) || 0;
   if (n <= 0) return 0;
-  if (n < 100) return n * 100 + 1;
+  /* <100 视为月份，补为 MM00（10 -> 1000）；<1000 视为 MDD，补为 0MDD（515 -> 0515）。 */
+  if (n < 100) return n * 100;
+  if (n < 1000) return String(n).padStart(4, '0');
   return n;
 }
 function pad2Display(v) {
@@ -2073,7 +2075,8 @@ function getAirDate(row, parsed, delayGetter) {
   const year = Number(effective(row, '年', parsed));
   const kai = normalizeKai(Number(effective(row, '开播', parsed)));
   if (!year || !kai) return null;
-  const mm = Math.floor(kai / 100), dd = kai % 100;
+  /* MM00 表示“只有月份、日期未知”，排程时按该月 1 日计算；显示仍保留 00 并高亮。 */
+  const mm = Math.floor(kai / 100), dd = kai % 100 || 1;
   const houRaw = String(effective(row, '放送', parsed) ?? '').trim();
   let hh = 0, mi = 0;
   if (houRaw && !isNaN(Number(houRaw))) { const hou = Number(houRaw); hh = Math.floor(hou / 100); mi = hou % 100; }
@@ -2307,9 +2310,9 @@ function parseBangumiSubject(html, subjectId) {
   }
   const prg = doc.querySelectorAll('.prg_list li');
   for (const ep of prg) { if (ep.classList.contains('subtitle')) break; eps++; }
-  const bgmText = `${subjectId},${bgmName},${bgmTrans},${y||''},${md||''},${eps||''}`;
+  const bgmText = `${subjectId},${bgmName},${bgmTrans},${y},${md},${eps}`;
   const bgmUrl = officialUrl || '';
-  return { id: subjectId, name: bgmName, trans: bgmTrans, bgmText, bgmUrl, bgmName, bgmTrans, y:y||'', md:md||'', eps:eps||'', officialUrl };
+  return { id: subjectId, name: bgmName, trans: bgmTrans, bgmText, bgmUrl, bgmName, bgmTrans, y, md, eps, officialUrl };
 }
 /* ===== subject 页 BGMID 信息行（从 BangumiHotkey 迁移过来） ===== */
 const BGM_INFO_ATTR = 'data-acgrip-bgm-info';
@@ -3159,7 +3162,7 @@ function showEditDialog() {
 延日列：支持算式与函数，@ 表示当前下集数字。如 @*2、@+7、@-5；
 或 =SUM((@&gt;={8,10,12,14,16})*-1) 表示下集达到 8,10,12,14,16 时各提前 1 天，并累计。
 BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进入编辑，可分别填写文本与 URL。粘贴含链接的富文本时会自动拆到两个 input。
-开播列：输入 &lt;100 的数字视为月份，自动转换为该月 1 号（如 10 → 1001）。
+开播列：输入 &lt;100 的数字视为月份，补为 MM00（如 10 → 1000）；输入 &lt;1000 的 3 位数补为 0MDD（如 515 → 0515）。只有月份（%100=0）的格子高亮。
 排除规则表（last.* 表下方）：日期列 MMDD、规则列正则，都可直接改；顶部空白行输入规则后回车即新增；清空规则或点行尾 × 即删除；回车或点别处生效，并立刻刷新页面配色与未查看边界。规则中的 简/繁/日 会自动互相兼容（匹配三者任一）。
 
 快捷键：
@@ -5272,8 +5275,12 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
       if (!isEditing) {
         const raw = String(row.开播 ?? '').trim();
         const num = Number(raw);
-        if (raw && Number.isFinite(num) && num > 0 && num < 100) kaiInput.value = String(normalizeKai(num));
+        if (raw && Number.isFinite(num) && num > 0 && num < 1000) kaiInput.value = String(normalizeKai(num));
         else kaiInput.value = raw;
+        /* 只有月份（%100=0）或 <100 的输入视为日期不完整，高亮提醒。 */
+        const shown = Number(kaiInput.value);
+        const tdKai = kaiInput.closest('td');
+        if (tdKai) tdKai.classList.toggle('hl-warn', Number.isFinite(shown) && shown > 0 && shown % 100 === 0);
       }
     }
 
@@ -6365,7 +6372,9 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     if (hou > 2359) { if (els.hou) els.hou.classList.add('hl-warn'); if (els.air) els.air.classList.add('hl-warn'); }
     const kaiRaw = String(row.开播 ?? '').trim();
     const kaiRawNum = Number(kaiRaw);
-    if (kaiRaw && Number.isFinite(kaiRawNum) && kaiRawNum > 0 && kaiRawNum < 100) {
+    const kaiNorm = Number(normalizeKai(kaiRawNum));
+    /* 只有月份（1000、1200…）或 <100 的输入（归一化后同样 %100=0）都高亮。 */
+    if (kaiRaw && Number.isFinite(kaiNorm) && kaiNorm > 0 && kaiNorm % 100 === 0) {
       if (els.kai) els.kai.classList.add('hl-warn');
       const kaiTd = els.kai ? els.kai.closest('td') : null;
       if (kaiTd) kaiTd.classList.add('hl-warn');

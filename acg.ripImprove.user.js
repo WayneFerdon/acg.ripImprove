@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.9.1
+// @version      1.9.2
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -669,9 +669,9 @@ function getDisplay() {
   unviewedCount.title = '当前页未查看的条目数（不含已排除）';
   unviewedCount.style.cssText = 'display:none;background:#c0392b;color:#fff;border-radius:9px;padding:0 6px;font-size:11px;line-height:15px;font-family:inherit;';
   display.appendChild(unviewedCount);
-  const timeText = cE('span');
+  const timeText = cE('div');
   timeText.id = 'acgrip-time-text';
-  timeText.style.cssText = 'white-space:pre; text-align:left;';
+  timeText.style.cssText = 'white-space:pre; text-align:left; display:flex; flex-direction:column; align-items:stretch; min-width:320px;';
   display.appendChild(timeText);
   display.timeText = timeText;
   getDisplayHost().appendChild(display);
@@ -1319,6 +1319,49 @@ async function downloadSince(sinceUrl, onlyRules = null) {
   onHandleItems(setDisplayHighlight);
 }
 
+/* 已出资源 / 已播出：与「已播出」按钮同一口径——
+ * 分母=播出时间已过的非空行，分子=其中资源列或规则列含 http(s) 链接的行。 */
+function airedResourceCountText() {
+  try {
+    const bd = getValue('bangumiData');
+    const rows = (bd && Array.isArray(bd.rows)) ? bd.rows : [];
+    const delayData = (bd && bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : { rows: [] };
+    const delayGetter = (r, p) => lookupDelayFromData(r, p, delayData);
+    const now = Date.now();
+    let aired = 0, withResource = 0;
+    for (const row of rows) {
+      if (!row || rowIsEmpty(row)) continue;
+      const air = getAirDate(row, parseBGMID(row.BGMID), delayGetter);
+      if (!air || air.getTime() >= now) continue;
+      aired++;
+      const res = expandResourceUrl(String(row.资源 ?? '').trim(), row);
+      const rule = expandResourceUrl(String(row.规则 ?? '').trim(), row);
+      if (isHttpUrl(res) || isHttpUrl(rule)) withResource++;
+    }
+    return `${withResource}/${aired}`;
+  } catch { return '0/0'; }
+}
+/* 第一行左 n/m、右 @时间；其余行保持原样。 */
+function renderTimeText(el, countText, atText, restLines = []) {
+  if (!el) return;
+  el.textContent = '';
+  const first = cE('div');
+  first.style.cssText = 'display:flex;justify-content:space-between;gap:12px;white-space:pre;';
+  const left = cE('span');
+  left.textContent = String(countText ?? '0/0');
+  const right = cE('span');
+  right.style.cssText = 'text-align:right;white-space:pre;';
+  right.textContent = String(atText ?? '');
+  first.appendChild(left);
+  first.appendChild(right);
+  el.appendChild(first);
+  if (restLines.length) {
+    const rest = cE('div');
+    rest.style.cssText = 'white-space:pre;';
+    rest.textContent = restLines.join('\n');
+    el.appendChild(rest);
+  }
+}
 /* ===== 倒计时 ===== */
 async function autoReload() {
   const index = gE('.post-index');
@@ -1404,12 +1447,12 @@ async function autoReload() {
       for (const k of Object.keys(trackingItems)) {
         if (!isDHHMM(trackingItems[k]) && isRuleInferable(k)) pendingKeys.push(k);
       }
-      const lines = ['已出资源/已播出 @' + last, '（等待调度信息…）'];
+      const lines = ['（等待调度信息…）'];
       lines.push(`待推断: ${pendingKeys.length} 条 | 已推断: ${Object.keys(inferredTimesCache).length} 条`);
       lines.push(inferenceStatus.message || inferenceStatus.phase);
       if (inferenceStatus.page) lines.push(`已扫描页: ${inferenceStatus.page}`);
       if (pendingKeys.length && pendingKeys.length <= 5) lines.push('待推断键:\n' + pendingKeys.map(k => '  ' + k).join('\n'));
-      disp.timeText.innerText = lines.join('\n');
+      renderTimeText(disp.timeText, airedResourceCountText(), '@' + last, lines);
       await sleep(_1s);
       continue;
     }
@@ -1420,7 +1463,7 @@ async function autoReload() {
     const time = `${pad(Math.floor(remain / _1h / 24), ' ')}+${pad(Math.floor(remain % (24 * _1h) / _1h), ' ')}:${pad(Math.floor(remain % _1h / _1m))}:${pad(Math.floor(remain % _1m / _1s))}`;
     const nextTimeDisplay = `${pad(Math.floor(nextTimeRaw / digits / digits), ' ')}-${pad(Math.floor(nextTimeRaw / digits) % digits)}:${pad(Math.floor(nextTimeRaw % digits))}`;
     document.title = time;
-    disp.timeText.innerText = `已出资源/已播出 @${last}\n${time} ${next} @ ${nextTimeDisplay}`;
+    renderTimeText(disp.timeText, airedResourceCountText(), '@' + last, [`${time} ${next} @ ${nextTimeDisplay}`]);
     await sleep(_1s);
   }
   if (!done) return;

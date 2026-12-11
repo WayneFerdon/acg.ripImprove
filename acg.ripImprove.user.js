@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.10.3
+// @version      1.10.4
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -3069,6 +3069,8 @@ function showEditDialog() {
     #gmEditOverlay .u-res-display a[href],
     #gmEditOverlay .u-bgmid-display[href] { cursor: pointer; }
     #gmEditOverlay .from-default { font-weight: bold; }
+    /* 手动输入覆盖了非空默认值（BGMID 解析值）的格子加粗。 */
+    #gmEditOverlay .u-main-table td.override-default input { font-weight: bold; }
 
     #gmEditOverlay .u-res-display { cursor:default; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; }
     #gmEditOverlay .u-res-edit-btn { cursor:pointer; background:none; border:none; padding:0 2px; flex-shrink:0; color:#ccc; font-size: 12pt; line-height: 20px; }
@@ -5528,6 +5530,20 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     const ph = (cls, v) => { const el = tr.querySelector('.' + cls); if (el) el.placeholder = v || ''; };
     ph('u-name', parsed.名称); ph('u-cn', parsed.中文); ph('u-year', normalizeYearDisplay(parsed.年));
     ph('u-kai', normalizeKai(parsed.开播 ?? 0) || ''); ph('u-max', parsed.最大);
+
+    /* 手动覆盖默认值：默认值（BGMID 解析）非空且用户值与默认值不同 -> 加粗。
+     * 比较走显示口径（年补两位、开播补多少位），避免 2026 与 26、10 与 1000 被误判成冲突。 */
+    const overDef = (cls, defText, curText) => {
+      const el = tr.querySelector('.' + cls); if (!el) return;
+      const td = el.closest('td'); if (!td) return;
+      const d = String(defText ?? '').trim(), c = String(curText ?? '').trim();
+      td.classList.toggle('override-default', !!d && !!c && d !== c);
+    };
+    overDef('u-name', parsed.名称, row.名称);
+    overDef('u-cn', parsed.中文, row.中文);
+    overDef('u-year', normalizeYearDisplay(parsed.年), normalizeYearDisplay(row.年));
+    overDef('u-kai', normalizeKai(parsed.开播 ?? 0) || '', normalizeKai(row.开播 ?? 0) || '');
+    overDef('u-max', parsed.最大, row.最大);
 
     const nextInput = tr.querySelector('.u-next');
     if (nextInput) {

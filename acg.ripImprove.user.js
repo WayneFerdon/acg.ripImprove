@@ -1460,9 +1460,10 @@ async function autoReload() {
     if (next !== waiting) [previous, waiting, start] = [total, next, now];
     remain = previous - now + start;
     if (remain <= 0) { done = true; break; }
-    const time = `${pad(Math.floor(remain / _1h / 24), ' ')}+${pad(Math.floor(remain % (24 * _1h) / _1h), ' ')}:${pad(Math.floor(remain % _1h / _1m))}:${pad(Math.floor(remain % _1m / _1s))}`;
+    const days = Math.floor(remain / _1h / 24);
+    const time = `${days ? days+'+' : ''}${Math.floor(remain % (24 * _1h) / _1h)}:${pad(Math.floor(remain % _1h / _1m))}:${pad(Math.floor(remain % _1m / _1s))}`;
     const nextTimeDisplay = `${pad(Math.floor(nextTimeRaw / digits / digits), ' ')}-${pad(Math.floor(nextTimeRaw / digits) % digits)}:${pad(Math.floor(nextTimeRaw % digits))}`;
-    document.title = time;
+    document.title = airedResourceCountText() + '|' + time;
     renderTimeText(disp.timeText, airedResourceCountText(), '@' + last, [`${time} ${next} @ ${nextTimeDisplay}`]);
     await sleep(_1s);
   }
@@ -2288,7 +2289,7 @@ function parseBangumiSubject(html, subjectId) {
     const cjkTitle = (titleAttr.match(/[\u4e00-\u9fff]/g) || []).length;
     if (cjkText > cjkTitle) { bgmTrans = textContent; bgmName = titleAttr || textContent; }
     else if (cjkTitle > cjkText) { bgmName = textContent; bgmTrans = titleAttr; }
-    else { bgmName = textContent || titleAttr; bgmTrans = titleAttr && titleAttr !== bgmName ? titleAttr : ''; }
+    else { bgmName = textContent || titleAttr; bgmTrans = titleAttr || ''; }
   }
   let y = '0', md = '0000', eps = 0;
   /* 与 BangumiHotkey 统一：取“开始/放送”行的值节点，按 年|月|日|-|/ 拆分后各取末两位。
@@ -2306,21 +2307,21 @@ function parseBangumiSubject(html, subjectId) {
   }
   const prg = doc.querySelectorAll('.prg_list li');
   for (const ep of prg) { if (ep.classList.contains('subtitle')) break; eps++; }
-  const bgmText = `${subjectId},${bgmName},${bgmTrans},${y},${md},${eps}`;
+  const bgmText = `${subjectId},${bgmName},${bgmTrans},${y||''},${md||''},${eps||''}`;
   const bgmUrl = officialUrl || '';
-  return { id: subjectId, name: bgmName, trans: bgmTrans, bgmText, bgmUrl, bgmName, bgmTrans, y, md, eps, officialUrl };
+  return { id: subjectId, name: bgmName, trans: bgmTrans, bgmText, bgmUrl, bgmName, bgmTrans, y:y||'', md:md||'', eps:eps||'', officialUrl };
 }
 /* ===== subject 页 BGMID 信息行（从 BangumiHotkey 迁移过来） ===== */
 const BGM_INFO_ATTR = 'data-acgrip-bgm-info';
 function bgmInfoTextOf(info) {
-  return `${info.id},${info.name || ''},${info.trans || ''},${info.y || '0'},${info.md || '0000'},${info.eps ?? 0}`;
+  return `${info.id},${info.name || ''},${info.trans || ''},${info.y || ''},${info.md || ''},${info.eps ?? ''}`;
 }
 function parseBgmInfoLine(text) {
   const parts = String(text ?? '').trim().split(',');
   if (parts.length < 6 || !/^\d+$/.test(parts[0].trim())) return null;
   return {
     id: parts[0].trim(), name: parts[1].trim(), trans: parts[2].trim(),
-    y: parts[3].trim() || '0', md: parts[4].trim() || '0000', eps: parts[5].trim() || '0',
+    y: parts[3].trim() || '', md: parts[4].trim() || '', eps: parts[5].trim() || '',
   };
 }
 /* 确保 .nameSingle 下只有一条信息行；若旧 BangumiHotkey 仍留有无标记的同格式行，直接接管。 */

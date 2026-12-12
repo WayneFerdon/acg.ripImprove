@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.10.4
+// @version      1.10.5
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -2639,6 +2639,27 @@ function bgmSubjectMarkedWatching(doc = document) {
   return a.classList.contains('selected') || a.classList.contains('focus') ||
     (a.parentElement && a.parentElement.classList.contains('selected'));
 }
+/* 条目页是否已把该 subject 的「收藏状态」标为看过。
+ * 只看收藏盒（.interest_now.collect / .SidePanel.collect-border / #collect:checked），
+ * 绝不读集数标记（.epBtnWatched / #watchedeps），两者是互相独立的状态。 */
+function bgmSubjectMarkedCollected(doc = document) {
+  if (!doc || !doc.querySelector) return false;
+  const panel = doc.querySelector('#panelInterestWrapper, .panelInterestWrapper');
+  if (panel) {
+    const nowEl = panel.querySelector('.interest_now');
+    if (nowEl) return nowEl.classList.contains('collect') || /看过|读过|玩过|听过/.test((nowEl.textContent || '').trim());
+    const borderEl = panel.querySelector('.SidePanel[class*="-border"]');
+    if (borderEl) return borderEl.classList.contains('collect-border');
+    const checked = panel.querySelector('.collectType input[name="interest"]:checked');
+    if (checked) return checked.id === 'collect' || String(checked.value) === '2';
+  }
+  const links = [...doc.querySelectorAll('.secTab li a')];
+  if (!links.length) return false;
+  const a = links.find(x => /看过|读过|玩过|听过/.test((x.textContent || '').trim()));
+  if (!a) return false;
+  return a.classList.contains('selected') || a.classList.contains('focus') ||
+    (a.parentElement && a.parentElement.classList.contains('selected'));
+}
 function rowIsEmpty(r) {
   if (!r) return true;
   const keys = ['下集','中文','名称','年','开播','放送','最大','初始','前季','更新','BGMID','BGMIDURL','资源','规则','延周','延日','已下载'];
@@ -2833,6 +2854,26 @@ async function updateFromBangumiSubjectPage() {
 
   const bd = getValue('bangumiData');
   if (!bd || !Array.isArray(bd.rows)) return;
+
+  /* 收藏盒标为「看过」：直接移除该 subject 在表格中的全部记录。
+   * 判定只依据收藏状态（bgmSubjectMarkedCollected），与单集 watched 标记无关；
+   * 信息行已在上面补写，删除不受元数据回写影响。 */
+  if (bgmSubjectMarkedCollected(document)) {
+    const before = bd.rows.length;
+    /* 留下被删行的规则 / BGMID，便于误删时从控制台手工恢复。 */
+    const removedRows = bd.rows.filter(row => getBgmIdFromBGMID(row.BGMID) === subjectId);
+    bd.rows = bd.rows.filter(row => getBgmIdFromBGMID(row.BGMID) !== subjectId);
+    const removed = before - bd.rows.length;
+    if (removed) {
+      setValue('bangumiData', bd);
+      console.log('[SubjectPage] 已标为看过，移除条目', subjectId, `(移除 ${removed} 行)`,
+        removedRows.map(r => `${r.规则 || ''} | ${r.BGMID || ''}`).join(' ; '));
+      showToast(`已移除看过的条目（${removed} 行）`);
+    } else {
+      console.log('[SubjectPage] 已标为看过，表格无对应记录', subjectId);
+    }
+    return;
+  }
 
   let changed = false;
   let added = false;

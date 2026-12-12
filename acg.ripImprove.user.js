@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.10.5
+// @version      1.10.6
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -246,6 +246,7 @@ function nextAirAt() {
   let bd;
   try { bd = getValue('bangumiData'); } catch { return 0; }
   if (!bd || !Array.isArray(bd.rows) || !bd.rows.length) return 0;
+  if (pruneOrphanDelayFor(bd)) setValue('bangumiData', bd);
   const delayData = (bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : { rows: [] };
   const now = Date.now();
   let min = 0;
@@ -497,6 +498,8 @@ function loadDatas() {
   if (repairBangumiRows(bd)) { migrated = true; setUpdated({ bangumi: 0 }); }
   if (bd.tracking) { delete bd.tracking; migrated = true; }
   if (bd.trackingDownloaded) { delete bd.trackingDownloaded; migrated = true; }
+  /* 脏数据超过保留期（3 个月）在此真正删除；孤儿延周留到实际取用时再清理。 */
+  if (pruneExpiredTrash(bd)) migrated = true;
   /* BGMID 迁移：旧版本 BGMID 存 HTML，新版本 BGMID 存纯文本，URL 单独存 BGMIDURL */
   for (const r of bd.rows) {
     const mig = migrateBGMIDFields(r);
@@ -542,6 +545,82 @@ function loadDatas() {
     lastViewed = idToHref(lastData.viewed);
   } else { last = lastDownload = lastViewed = undefined; }
 }
+/* ===== 脏数据区（软删除）=====
+ * 主记录在 subject 页标为「看过」时移入 trash.rows；
+ * 延周推迟到实际取用时，若主记录已无对应名称再移入 trash.delayRows。
+ * 两者都从正式记录中移除，因此显示/计算天然不参与；保留 TRASH_TTL_MS 后彻底删除。 */
+const TRASH_TTL_MS = 90 * 24 * 3600 * 1000; /* 3 个月 */
+
+function ensureTrash(bd) {
+  if (!bd || typeof bd !== 'object' || Array.isArray(bd)) return null;
+  if (!bd.trash || typeof bd.trash !== 'object' || Array.isArray(bd.trash)) bd.trash = {};
+  if (!Array.isArray(bd.trash.rows)) bd.trash.rows = [];
+  if (!Array.isArray(bd.trash.delayRows)) bd.trash.delayRows = [];
+  return bd.trash;
+}
+/* 清掉超过保留期的脏数据；返回是否有变更。removedAt 非法也视为过期，避免永久残留。 */
+function pruneExpiredTrash(bd, now = Date.now()) {
+  const trash = ensureTrash(bd);
+  if (!trash) return false;
+  let changed = false;
+  for (const key of ['rows', 'delayRows']) {
+    const kept = trash[key].filter(e => {
+      const t = Number(e && e.removedAt);
+      return Number.isFinite(t) && t > 0 && (now - t) < TRASH_TTL_MS;
+    });
+    if (kept.length !== trash[key].length) { trash[key] = kept; changed = true; }
+  }
+  return changed;
+}
+/* 主记录仍然有效的名称（与 lookupDelayFromData 的匹配口径一致）。 */
+function activeDelayNames(bd) {
+  const names = new Set();
+  const rows = (bd && Array.isArray(bd.rows)) ? bd.rows : [];
+  for (const row of rows) {
+    if (!row || rowIsEmpty(row)) continue;
+    const parsed = parseBGMID(row.BGMID);
+    for (const key of ['中文', '名称']) {
+      const n = String(effective(row, key, parsed) || '').trim();
+      if (n) names.add(n);
+    }
+  }
+  return names;
+}
+/* 延周软删除：主记录中已无对应名称的延周行移入脏数据区。
+ * 名称为空的行跳过（可能是刚新增、尚未填名的占位行）。 */
+function pruneOrphanDelayRows(bd, now = Date.now()) {
+  if (!bd || typeof bd !== 'object') return false;
+  const delay = (bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : null;
+  const trash = ensureTrash(bd);
+  if (!delay || !trash) return false;
+  const names = activeDelayNames(bd);
+  const keep = [], orphan = [];
+  for (const dr of delay.rows) {
+    const n = String((dr && dr.名称) || '').trim();
+    if (!n || names.has(n)) keep.push(dr);
+    else orphan.push(dr);
+  }
+  let changed = false;
+  if (orphan.length) {
+    for (const dr of orphan) trash.delayRows.push({ removedAt: now, data: dr });
+    delay.rows = keep;
+    changed = true;
+    console.log('[脏数据] 延周无对应主记录，移入回收站', orphan.map(d => d.名称).join(' / '));
+  }
+  if (pruneExpiredTrash(bd, now)) changed = true;
+  return changed;
+}
+let _orphanDelayPruneAt = 0;
+/* 计算路径的节流入口：延周被实际查询时，在持有 bd 的调用方对同一对象清理，
+ * 避免查询函数内部写 GM 后被调用方的旧 bd 引用覆盖。返回是否变更。 */
+function pruneOrphanDelayFor(bd) {
+  if (!bd) return false;
+  const now = Date.now();
+  if (now - _orphanDelayPruneAt < 1500) return false;
+  _orphanDelayPruneAt = now;
+  try { return pruneOrphanDelayRows(bd, now); }
+  catch (e) { console.error('[脏数据] 延周清理失败', e); return false; }
+}
 /** 从 bangumiData.delay 里查延周（不依赖面板 DOM，可在无 UI 环境调用） */
 function lookupDelayFromData(row, parsed, delayData) {
   const keys = [
@@ -585,6 +664,7 @@ function saveBangumiData() {
     if (list) row.已下载 = parseDownloadedToList(list);
   }
   for (const row of bd.rows) cleanRowObject(row);
+  pruneOrphanDelayFor(bd); /* 同一 bd 对象上清理，末尾统一 setValue */
   const delayData = (bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : { rows: [] };
   for (const row of bd.rows) {
     try {
@@ -629,8 +709,9 @@ function precomputeAirDatesGlobal() {
   try {
     const bd = getValue('bangumiData');
     if (!bd || !Array.isArray(bd.rows)) return;
-    const delayData = (bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : { rows: [] };
     let changed = false;
+    if (pruneOrphanDelayFor(bd)) changed = true;
+    const delayData = (bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : { rows: [] };
     for (const row of bd.rows) {
       const parsed = parseBGMID(row.BGMID);
       const delayGetter = (r, p) => lookupDelayFromData(r, p, delayData);
@@ -1570,6 +1651,7 @@ function airedResourceCountText() {
   try {
     const bd = getValue('bangumiData');
     const rows = (bd && Array.isArray(bd.rows)) ? bd.rows : [];
+    if (bd && pruneOrphanDelayFor(bd)) setValue('bangumiData', bd);
     const delayData = (bd && bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : { rows: [] };
     const delayGetter = (r, p) => lookupDelayFromData(r, p, delayData);
     const now = Date.now();
@@ -2860,15 +2942,21 @@ async function updateFromBangumiSubjectPage() {
    * 信息行已在上面补写，删除不受元数据回写影响。 */
   if (bgmSubjectMarkedCollected(document)) {
     const before = bd.rows.length;
-    /* 留下被删行的规则 / BGMID，便于误删时从控制台手工恢复。 */
+    /* 不硬删除：整行移入脏数据区（带移除时间），正式 rows 中立刻移除，
+     * 因此显示/计算都不再参与；满 3 个月后由 loadDatas 真正清除。
+     * 延周此刻不动，等面板显示或延周计算时再按主记录是否仍存在清理。 */
     const removedRows = bd.rows.filter(row => getBgmIdFromBGMID(row.BGMID) === subjectId);
     bd.rows = bd.rows.filter(row => getBgmIdFromBGMID(row.BGMID) !== subjectId);
     const removed = before - bd.rows.length;
     if (removed) {
+      const at = Date.now();
+      const trash = ensureTrash(bd);
+      for (const row of removedRows) trash.rows.push({ removedAt: at, data: row });
+      pruneExpiredTrash(bd, at);
       setValue('bangumiData', bd);
-      console.log('[SubjectPage] 已标为看过，移除条目', subjectId, `(移除 ${removed} 行)`,
+      console.log('[SubjectPage] 已标为看过，移入脏数据区', subjectId, `(移除 ${removed} 行；保留 ${TRASH_TTL_MS / 86400000} 天)`,
         removedRows.map(r => `${r.规则 || ''} | ${r.BGMID || ''}`).join(' ; '));
-      showToast(`已移除看过的条目（${removed} 行）`);
+      showToast(`已移除看过的条目（${removed} 行，保留 90 天可恢复）`);
     } else {
       console.log('[SubjectPage] 已标为看过，表格无对应记录', subjectId);
     }
@@ -2957,6 +3045,10 @@ function showEditDialog() {
   if (orphan) orphan.remove();          /* 没有配套闭包的僵尸节点，删掉重建 */
 
   let bd = getValue('bangumiData') ?? { rows: [], delay: { rows: [] } };
+  /* 面板要显示延周表，属于「用到延周」：此时清理主记录已无对应条目的延周行。 */
+  try {
+    if (pruneOrphanDelayRows(bd)) setValue('bangumiData', bd);
+  } catch (e) { console.error('[脏数据] 面板延周清理失败', e); }
   let draftLast = null;
   try {
     const draftRaw = localStorage.getItem('acgrip_draft_edit');

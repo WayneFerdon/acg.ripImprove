@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.10.6
+// @version      1.10.7
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -1648,25 +1648,23 @@ async function downloadSince(sinceUrl, onlyRules = null) {
 /* 已出资源 / 已播出：与「已播出」按钮同一口径——
  * 分母=播出时间已过的非空行，分子=其中资源列或规则列含 http(s) 链接的行。 */
 function airedResourceCountText() {
-  try {
-    const bd = getValue('bangumiData');
-    const rows = (bd && Array.isArray(bd.rows)) ? bd.rows : [];
-    if (bd && pruneOrphanDelayFor(bd)) setValue('bangumiData', bd);
-    const delayData = (bd && bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : { rows: [] };
-    const delayGetter = (r, p) => lookupDelayFromData(r, p, delayData);
-    const now = Date.now();
-    let aired = 0, withResource = 0;
-    for (const row of rows) {
-      if (!row || rowIsEmpty(row)) continue;
-      const air = getAirDate(row, parseBGMID(row.BGMID), delayGetter);
-      if (!air || air.getTime() >= now) continue;
-      aired++;
-      const res = expandResourceUrl(String(row.资源 ?? '').trim(), row);
-      const rule = expandResourceUrl(String(row.规则 ?? '').trim(), row);
-      if (isHttpUrl(res) || isHttpUrl(rule)) withResource++;
-    }
-    return `${withResource}/${aired}`;
-  } catch { return '0/0'; }
+  const bd = getValue('bangumiData');
+  const rows = (bd && Array.isArray(bd.rows)) ? bd.rows : [];
+  if (bd && pruneOrphanDelayFor(bd)) setValue('bangumiData', bd);
+  const delayData = (bd && bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : { rows: [] };
+  const delayGetter = (r, p) => lookupDelayFromData(r, p, delayData);
+  const now = Date.now();
+  let aired = 0, withResource = 0;
+  for (const row of rows) {
+    if (!row || rowIsEmpty(row)) continue;
+    const air = getAirDate(row, parseBGMID(row.BGMID), delayGetter);
+    if (!air || air.getTime() >= now) continue;
+    aired++;
+    const res = expandResourceUrl(String(row.资源 ?? '').trim(), row);
+    const rule = expandResourceUrl(String(row.规则 ?? '').trim(), row);
+    if (isHttpUrl(res) || isHttpUrl(rule)) withResource++;
+  }
+  return (aired || withResource) ? `${withResource}/${aired}` : '';
 }
 /* 第一行左 n/m、右 @时间；其余行保持原样。 */
 function renderTimeText(el, countText, atText, restLines = []) {
@@ -1765,6 +1763,7 @@ async function autoReload() {
   })();
   let remain, previous, waiting, start;
   while (!done) {
+    const aired = airedResourceCountText();
     if (next === undefined) {
       inferredTimes = { ...inferredTimesCache, ...buildInferredTimesFromCurrentPage() };
       const current = computeCurrent();
@@ -1779,7 +1778,7 @@ async function autoReload() {
       lines.push(inferenceStatus.message || inferenceStatus.phase);
       if (inferenceStatus.page) lines.push(`已扫描页: ${inferenceStatus.page}`);
       if (pendingKeys.length && pendingKeys.length <= 5) lines.push('待推断键:\n' + pendingKeys.map(k => '  ' + k).join('\n'));
-      renderTimeText(disp.timeText, airedResourceCountText(), '@' + last, lines);
+      renderTimeText(disp.timeText, aired, '@' + last, lines);
       await sleep(_1s);
       continue;
     }
@@ -1790,8 +1789,8 @@ async function autoReload() {
     const days = Math.floor(remain / _1h / 24);
     const time = `${days ? days+'+' : ''}${Math.floor(remain % (24 * _1h) / _1h)}:${pad(Math.floor(remain % _1h / _1m))}:${pad(Math.floor(remain % _1m / _1s))}`;
     const nextTimeDisplay = `${pad(Math.floor(nextTimeRaw / digits / digits), ' ')}-${pad(Math.floor(nextTimeRaw / digits) % digits)}:${pad(Math.floor(nextTimeRaw % digits))}`;
-    document.title = airedResourceCountText() + '|' + time;
-    renderTimeText(disp.timeText, airedResourceCountText(), '@' + last, [`${time} ${next} @ ${nextTimeDisplay}`]);
+    document.title = (aired ? aired + '|' : '') + time;
+    renderTimeText(disp.timeText, aired, '@' + last, [`${time} ${next} @ ${nextTimeDisplay}`]);
     await sleep(_1s);
   }
   if (!done) return;

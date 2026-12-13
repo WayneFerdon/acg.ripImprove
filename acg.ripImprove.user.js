@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.10.8
+// @version      1.10.9
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -2654,20 +2654,20 @@ function parseBangumiSubject(html, subjectId) {
   for (const ep of prg) { if (ep.classList.contains('subtitle')) break; eps++; }
   const bgmText = `${subjectId},${bgmName},${bgmTrans},${y},${md},${eps}`;
   const bgmUrl = officialUrl || '';
-  return { id: subjectId, name: bgmName, trans: bgmTrans, bgmText, bgmUrl, bgmName, bgmTrans, y, md, eps, officialUrl };
+  return { id: subjectId, name: bgmName, trans: bgmTrans, bgmText, bgmUrl, bgmName, bgmTrans:bgmTrans||'', y:y||'', md:md||'', eps:eps||'', officialUrl:officialUrl||'' };
 }
 /* ===== subject 页 BGMID 信息行（从 BangumiHotkey 迁移过来） ===== */
 const BGM_INFO_ATTR = 'data-acgrip-bgm-info';
 function bgmInfoTextOf(info) {
   /* 解析层存紧凑月份值（1 / 10），显示层统一补回 0100 / 1000。 */
   const md = normalizeKai(info.md ?? 0);
-  return `${info.id},${info.name || ''},${info.trans || ''},${info.y || '0'},${md || 0},${info.eps ?? 0}`;
+  return `${info.id},${info.name || ''},${info.trans || ''},${info.y || ''},${md || ''},${info.eps || ''}`;
 }
 function parseBgmInfoLine(text) {
   const parts = String(text ?? '').trim().split(',');
   if (parts.length < 6 || !/^\d+$/.test(parts[0].trim())) return null;
   return {
-    id: parts[0].trim(), name: parts[1].trim(), trans: parts[2].trim(),
+    id: parts[0].trim(), name: parts[1].trim(), trans: parts[2].trim() || '',
     y: parts[3].trim() || '', md: parts[4].trim() || '', eps: parts[5].trim() || '',
   };
 }

@@ -8125,7 +8125,7 @@ function bgHomeCollectGrid(grid, idx = -1, total = -1) {
   /* 必须先拿到页面集号，才能判断"相对 / 绝对 / Ep0 / 新季起点跳过" */
   const epNums = bgHomeEpisodeNumbers(listEl);
   const cand = bgHomeWatchedCandidates(row, epNums);
-  const { abs, targets } = cand;
+  const { rel, abs, targets } = cand;
   const candInfo = bgHomeCandInfo(cand);
   if (!targets.length) {
     bgLog(tag, `id=${subjectId} 名称="${subjName}" 下集=${nextEp} 前季=${prevEp} → 无有效目标集数，跳过（${candInfo}）`);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.10.9
+// @version      1.11.0
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -1645,24 +1645,27 @@ async function downloadSince(sinceUrl, onlyRules = null) {
   onHandleItems(setDisplayHighlight);
 }
 
-/* 已出资源 / 已播出：与「已播出」按钮同一口径——
- * 分母=播出时间已过的非空行，分子=其中资源列或规则列含 http(s) 链接的行。 */
+/* 已出资源 / 已播出：
+ * 分母 = 播出时间已过的非空行（与「已播出」按钮同口径）；
+ * 分子 = 其中「资源实际时刻已到」的行——只看时间是否到点，与资源类型无关
+ *        （http 链接与 torrent 类 DHHMM 一视同仁）。
+ * 资源时刻口径同倒计时：规则是链接用播出+delta，torrent 类用资源 DHHMM
+ * 配合下集播出日期定位七日内下一个星期X；绝不直接用 getAirDate 的播出时刻。 */
 function airedResourceCountText() {
   const bd = getValue('bangumiData');
   const rows = (bd && Array.isArray(bd.rows)) ? bd.rows : [];
   if (bd && pruneOrphanDelayFor(bd)) setValue('bangumiData', bd);
   const delayData = (bd && bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : { rows: [] };
   const delayGetter = (r, p) => lookupDelayFromData(r, p, delayData);
-  const now = Date.now();
+  const nowMs = Date.now();
   let aired = 0, withResource = 0;
   for (const row of rows) {
     if (!row || rowIsEmpty(row)) continue;
     const air = getAirDate(row, parseBGMID(row.BGMID), delayGetter);
-    if (!air || air.getTime() >= now) continue;
+    if (!air || air.getTime() >= nowMs) continue;
     aired++;
-    const res = expandResourceUrl(String(row.资源 ?? '').trim(), row);
-    const rule = expandResourceUrl(String(row.规则 ?? '').trim(), row);
-    if (isHttpUrl(res) || isHttpUrl(rule)) withResource++;
+    const resMs = rowResourceMomentMs(row, delayGetter);
+    if (resMs > 0 && resMs <= nowMs) withResource++;
   }
   return (aired || withResource) ? `${withResource}/${aired}` : '';
 }
@@ -1687,6 +1690,40 @@ function renderTimeText(el, countText, atText, restLines = []) {
     el.appendChild(rest);
   }
 }
+/* 倒计时白名单：该规则对应的转存记录里至少有一个 mp4/mkv/ts 文件才纳入。
+ * recordNotes 由桥接脚本 setRecordNotes 推送（lines = 白名单文件名清单）；
+ * 无记录备注的条目（纯 torrent 规则、尚未走夸克转存）不做限制，保持旧行为。 */
+const COUNTDOWN_VIDEO_EXT_RE = /\.(mp4|mkv|ts)$/i;
+function ruleHasWhitelistedResource(key) {
+  const note = (typeof recordNoteFor === 'function') ? recordNoteFor({ 规则: key }) : null;
+  if (!note || !Array.isArray(note.lines) || !note.lines.length) return true; /* 无记录备注不限制 */
+  return note.lines.some(n => COUNTDOWN_VIDEO_EXT_RE.test(String(n ?? '').trim()));
+}
+/* 倒计时范围：资源实际时刻须落在 [当前-2h, 当前+60d) 内。
+ * 排除「现在 12 月却算到 4 月」这类跨太远的条目。返回 true 表示纳入。 */
+const COUNTDOWN_RANGE_FUTURE = 60 * _1d;
+function inCountdownRange(resOffset, current) {
+  if (!Number.isFinite(resOffset)) return true; /* 无资源偏移走 fallback，不额外排除 */
+  const delta = resOffset - current;
+  return delta >= -2 * _1h && delta < COUNTDOWN_RANGE_FUTURE;
+}
+
+/* 按规则 key 找到表格行，算它的资源实际时刻偏移（相对本周一 00:00）。
+ * 规则是链接 → 用播出时刻 + delta；规则非链接(torrent 类) → 用资源列 DHHMM
+ * 配合「下集」播出日期定位七日内下一个星期X。找不到行/时间返回 NaN（走 fallback）。 */
+function ruleResourceWeekOffset(key, dh) {
+  try {
+    const bd = getValue('bangumiData');
+    if (!bd || !Array.isArray(bd.rows)) return NaN;
+    const row = bd.rows.find(r => r && String(r.规则 ?? '').trim() === key);
+    if (!row) return NaN;
+    const delayData = (bd.delay && Array.isArray(bd.delay.rows)) ? bd.delay : { rows: [] };
+    const delayGetter = (r, p) => lookupDelayFromData(r, p, delayData);
+    const off = rowResourceWeekOffset(row, delayGetter);
+    return off > 0 ? off : NaN;
+  } catch { return NaN; }
+}
+
 /* ===== 倒计时 ===== */
 async function autoReload() {
   const index = gE('.post-index');
@@ -1706,16 +1743,20 @@ async function autoReload() {
     const [dd, h, m, s] = [(d.getDay() || 7) - 1, d.getHours(), d.getMinutes(), d.getSeconds()];
     return (((dd * _1d / _1h + h) * _1h / _1m + m) * _1m / _1s + s) * _1s;
   }
-  function getRemain([i, t], current) {
-    const rawDay  = Math.floor(t / digits / digits);
-    const rawHour = Math.floor((t / digits) % digits);
-    const rawMin  = t % digits;
-    let day = rawDay, hour = rawHour;
-    if (hour >= 24) {
-      hour -= 24;
-      day = day === 7 ? 1 : day + 1;
+  function getRemain([i, t, resOffset], current) {
+    /* 优先用资源实际时刻偏移（已按「下集」播出日期定周次、资源 DHHMM 定时分）；
+     * 没有时退回旧的「DHHMM 当本周时刻」解析（兼容无播出日期的条目与测试桩）。 */
+    let time = resOffset;
+    if (!Number.isFinite(time)) {
+      const rawDay  = Math.floor(t / digits / digits);
+      const rawHour = Math.floor((t / digits) % digits);
+      const rawMin  = t % digits;
+      let day = rawDay, hour = rawHour;
+      if (hour >= 24) { hour -= 24; day = day === 7 ? 1 : day + 1; }
+      time = (day - 1) * _1d + hour * _1h + rawMin * _1m;
     }
-    const time = (day - 1) * _1d + hour * _1h + rawMin * _1m;
+    /* 保留 2h 过渡窗口：刚过点的条目继续显示「已过 X」，逐步过渡到后续条目，
+     * 避免最早未下载的一条把倒计时永久卡住。 */
     const delta = time + waitDuration - current;
     return [i, t, delta <= 0 ? time + 7 * _1d + waitDuration - current : delta];
   }
@@ -1725,8 +1766,17 @@ async function autoReload() {
      * 也不进入倒计时——它们不是"到期去看 torrent 列表"的规则。 */
     let items = Object.entries(trackingItems)
     .filter(([k]) => isRuleInferable(k))
-    .map(([k, t]) => [k, isDHHMM(t) ? t : (inferredTimes[k] || 0)])
-    .filter(([, t]) => t);
+    .map(([k, t]) => {
+      const dh = isDHHMM(t) ? t : (inferredTimes[k] || 0);
+      if (!dh) return null;
+      const resOffset = ruleResourceWeekOffset(k, dh);
+      /* 白名单：转存记录里只有非视频文件时，不纳入倒计时 */
+      if (!ruleHasWhitelistedResource(k)) return null;
+      /* 范围：资源时刻须在 [当前-2h, 当前+60d) 内，排除跨太远的条目 */
+      if (!inCountdownRange(resOffset, current)) return null;
+      return [k, dh, resOffset];
+    })
+    .filter(Boolean);
     if (!items.length) return null;
     items.sort((x, y) => getRemain(x, current)[2] - getRemain(y, current)[2]);
     items = items.filter(it => getRemain(it, current)[2] !== Infinity);
@@ -1960,6 +2010,68 @@ function getResourceTimeValue(row) {
   }
   if (isDHHMM(rawRes)) return { dh: Number(rawRes), source: 'abs' };
   return { dh: 0, source: 'none' };
+}
+
+/* ===== 资源实际时刻 =====
+ * DHHMM 只带「星期+时分」、不带周数。若直接当本周时刻，第12话的资源时间
+ * （如周二 20:55）会在本周二 20:55 被误判为「刚过 10 分钟」，进入倒计时的
+ * 2h 过渡窗口并被选中，同时被 withResource 误判为「资源已到」。
+ * 口径：以「下集」推算的播出日期为锚点，取七日内（含本日、不含下周同一日）
+ * 的下一个星期X，时刻取资源 DHHMM；绝不直接使用 getAirDate 返回的播出时刻。
+ * 这样「周日播出、周一出资源」会落到次日周一，而不是倒推回上一周。 */
+function weekStartMs(date) {
+  const d = (date instanceof Date && !isNaN(date.getTime())) ? date : new Date();
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() || 7) - 1)).getTime();
+}
+function dhhmmParts(dh) {
+  let day = Math.floor(dh / 10000);
+  let hh = Math.floor((dh / 100) % 100);
+  const mm = dh % 100;
+  if (hh >= 24) { hh -= 24; day = day === 7 ? 1 : day + 1; }
+  return { day, hh, mm };
+}
+/* 以 anchorDate 当天为起点，取「七日内（含本日）的下一个星期 day」的 Date。
+ * day：1=周一…7=周日；返回日期必落在 [anchor, anchor+7d) 区间内。 */
+function nextWeekdayWithin7(day, anchorDate) {
+  const anchor = (anchorDate instanceof Date && !isNaN(anchorDate.getTime())) ? anchorDate : new Date();
+  const cur = anchor.getDay() || 7;
+  return new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + (day - cur + 7) % 7);
+}
+/* 资源 DHHMM 相对「本周一 00:00」的毫秒偏移，周次由 nextWeekdayWithin7 决定。
+ * 无 airDate 时以当前日期为锚点（兼容尚无播出日期的条目）。 */
+function dhhmmWeekOffset(dh, airDate) {
+  const { day, hh, mm } = dhhmmParts(dh);
+  const target = nextWeekdayWithin7(day, airDate || new Date());
+  target.setHours(hh, mm, 0, 0);
+  return target.getTime() - weekStartMs(new Date());
+}
+/* 行资源实际时刻相对「本周一 00:00」的偏移：
+ * 规则是链接 → 播出时刻 + delta（delta 缺失按播出时刻）；
+ * 规则非链接(torrent 类) → 资源列绝对 DHHMM，周次借下集播出日期。 */
+/* 行资源实际时刻的绝对毫秒时间戳；算不出返回 0。 */
+function rowResourceMomentMs(row, delayGetter) {
+  if (!row) return 0;
+  const rule = expandResourceUrl(String(row.规则 ?? '').trim(), row);
+  const air = getAirDate(row, parseBGMID(row.BGMID), delayGetter);
+  if (!air) return 0;
+  if (isHttpUrl(rule)) {
+    /* 链接类必须有显式 delta 才算「有资源时间」；无 delta 时不参与资源已到统计 */
+    const delta = parseDeltaDHHMM(String(row.资源 ?? '').trim());
+    return delta ? air.getTime() + delta.ms : 0;
+  }
+  const rawRes = String(row.资源 ?? '').trim();
+  if (!isDHHMM(rawRes)) return 0;
+  return weekStartMs(new Date()) + dhhmmWeekOffset(Number(rawRes), air);
+}
+/* 相对本周一 00:00 的偏移，供倒计时与统计共用。 */
+function rowResourceWeekOffset(row, delayGetter) {
+  const ms = rowResourceMomentMs(row, delayGetter);
+  return ms > 0 ? ms - weekStartMs(new Date()) : 0;
+}
+/* 当前时刻相对「本周一 00:00」的偏移，与 dhhmmWeekOffset 同基准 */
+function weekNowOffset() {
+  const now = new Date();
+  return now.getTime() - weekStartMs(now);
 }
 
 function getResourceDisplayInfo(row) {

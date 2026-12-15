@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name acg.ripImprove.Bridge2QuarkPan
 // @namespace http://tampermonkey.net/
-// @version 3.25.0
+// @version 3.26.0
 // @description acg.rip 桥接：夸克转存业务编排（全表一次滚动 + 内存缓存；单行定位优先可见区 + 估计位置；表头状态快速返回；记录不按时间过期，过期只依据 acg.rip 清单；转存刷新后按 acg 最终名称改名 acg名称+原始文件名；跨标签页即时触发；多个子任务并行转存（同时打开全部分享页；任务/结果按 shareId 独立存键避免并发覆盖）；子任务前等待夸克助手 unsafeWindow 挂起门（清理完成才动子任务）；子任务/刷新/改名确认后放行挂起门，自动下载与关页交给夸克助手；改名时记录曾用名；匹配按最新名→曾用名→[bgm]兜底；全量重转时写入诊断 Debug；扫描不完整时中止转存；后台标签页加大步进与超时；关键等待严格化：超时≠成功；CD 状态按 shareId 去重；面板只显示统一的“待处理”（有下一集且该集未处理）；没有下一集时清掉 CD 且不再显示，悬停可看有下一集/已处理/冷却条目与下次尝试时间；转存记录以 shareId 为 key（不带 URL 前缀）且不再冗余 names/shareId 字段；链接规则行按“播出时间+资源偏移”到点才触发；记录列显示夸克已转存文件名，纯数字文件名或规则里的 ?match= 正则自动推进下集；页面常开时 5 分钟心跳，资源时间/CD 到期自动检查并同步表格）
 // @match *://acg.rip/*
 // @match https://pan.quark.cn/*
@@ -368,6 +368,19 @@
   }
   function normalizeFileName(s) { return sanitizeFileName(s); }
   function getComparableFileName(s) { return normalizeFileName(s); }
+
+  /* 视频文件白名单：与夸克助手同口径（mp4/mkv/ts）。
+   * 用改名前的原始名判断：转存后主脚本会加 [bgm] 标记块，扩展名仍在末尾，
+   * 因此这里对 sanitize 后的名字取扩展名即可。 */
+  const VIDEO_FILE_EXT_RE = /\.(mp4|mkv|ts)$/i;
+  function isVideoFileName(name) {
+    return VIDEO_FILE_EXT_RE.test(normalizeFileName(name));
+  }
+  /* 记录里的 fileInfos 可能含历史遗留的非视频条目；在消费端（记录列/下集推进）
+   * 再过滤一次，保证显示与计算都不受非视频文件影响。 */
+  function videoFileInfos(fileInfos) {
+    return (Array.isArray(fileInfos) ? fileInfos : []).filter(fi => isVideoFileName(fi && fi.name));
+  }
   function stripMarkerBlock(s) {
     let cur = String(s ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '');
     const re = new RegExp(`^(?:${escapeRegExp(FILE_NAME_MARKER)}[\\s\\S]*?${escapeRegExp(FILE_NAME_MARKER)})+`, 'i');
@@ -4698,14 +4711,14 @@
     return '';
   }
 
-  /* 纯数字文件名（01.mp4 / 12.mp4，允许补零）→ 最大集数；
+  /* 纯数字文件名（01.mp4 / 12.mkv / 03.ts，允许补零）→ 最大集数；
    * 只要混有一个不是这种命名的文件就返回 0（交给原来的匹配逻辑，不乱推集数）。 */
   function numericEpFromNames(names) {
     const list = (names || []).map(n => String(n || '').trim()).filter(Boolean);
     if (!list.length) return 0;
     let max = 0;
     for (const n of list) {
-      const m = n.match(/^0*(\d+)\.mp4$/i);
+      const m = n.match(/^0*(\d+)\.(?:mp4|mkv|ts)$/i);
       if (!m) return 0;
       const ep = Number(m[1]);
       if (!Number.isFinite(ep) || ep <= 0) return 0;
@@ -4773,7 +4786,8 @@
       if (!key) continue;
       const rec = recs[recordKey(key)];
       if (!rec || !Array.isArray(rec.fileInfos) || !rec.fileInfos.length) continue;
-      const names = rec.fileInfos.map(f => (f && f.name) || '').filter(Boolean);
+      /* 只统计视频文件（mp4/mkv/ts），排除字幕/压缩包等非视频条目 */
+      const names = videoFileInfos(rec.fileInfos).map(f => (f && f.name) || '').filter(Boolean);
       if (!names.length) continue;
       map[rule] = { compact: `夸克 ${names.length}`, header: '夸克', lines: names };
     }
@@ -4800,11 +4814,14 @@
       if (!key) continue;
       const rec = recs[recordKey(key)];
       if (!rec || !Array.isArray(rec.fileInfos) || !rec.fileInfos.length) continue;
+      /* 视频白名单：推进下集只看 mp4/mkv/ts，字幕/压缩包等不参与 */
+      const videoInfos = videoFileInfos(rec.fileInfos);
+      if (!videoInfos.length) continue;
       /* 有 ?match= 就按它认集数（比如 公司职员.EP(\d+)_字幕组.mp4）；否则走纯数字文件名 */
       const re = rowMatchRegex(row);
       const maxEp = re
-        ? maxEpByRegex(rec.fileInfos, re)
-        : numericEpFromNames(rec.fileInfos.map(f => f && f.name));
+        ? maxEpByRegex(videoInfos, re)
+        : numericEpFromNames(videoInfos.map(f => f && f.name));
       if (!maxEp) continue;
       const cur = Number(row.下集) || 0;
       if (maxEp !== cur) continue;

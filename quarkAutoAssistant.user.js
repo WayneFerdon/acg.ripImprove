@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         QuarkAutoAssistant
 // @namespace    quark-auto-save
-// @version      6.4.9
+// @version      6.5.0
 // @description  夸克网盘平台层：个人页清理（等列表就绪 → 滚动全量统计 → 删过期文件 → 逐条复核后清记录）→ unsafeWindow 挂起门 → 恢复后全量下载 → acg 唤起时走完下载即关页（不等 FDM）；FDM 完成后的云端删除走后台异步轮询。清记录有三道保险（删除结果可信才清、连续两轮确认缺失才清、全程审计留痕）；含 FDM 本地桥（127.0.0.1:8732）、UI、DOM 工具、暂停控制（转存逻辑交给桥接脚本）
 // @match        https://pan.quark.cn/*
 // @downloadURL https://github.com/WayneFerdon/acg.ripImprove/raw/refs/heads/main/quarkAutoAssistant.user.js
@@ -398,6 +398,13 @@
     return false;
   }
 
+  /* 视频文件白名单：转存 / 记录 / 统计只认这三种扩展名。
+   * 字幕（.ass/.srt）、压缩包、图片、nfo 等一律排除，不进入任何下游流程。 */
+  const VIDEO_FILE_EXT_RE = /\.(mp4|mkv|ts)$/i;
+  function isVideoFileName(name) {
+    return VIDEO_FILE_EXT_RE.test(String(name ?? '').trim());
+  }
+
   function scanFileRows(doc = document) {
     const out = [];
     const seen = new Set();
@@ -415,6 +422,10 @@
       const fid = row.getAttribute('data-row-key') || '';
       const key = fid || name;
       if (!name || seen.has(key)) continue;
+      /* 视频白名单：非视频文件不进入转存/记录/统计。
+       * 行内重命名中间态（inputEl 存在）必须保留——此时名字可能暂不带扩展名，
+       * 若过滤掉会让该行从列表消失，进而误清它的转存记录。 */
+      if (!inputEl && !isVideoFileName(name)) continue;
       let sizeStr = '';
       const tds = row.querySelectorAll('td');
       if (tds.length >= 3) sizeStr = (tds[2].textContent || '').trim();
@@ -3612,7 +3623,7 @@
     sleep: (ms) => sleep(ms, true),
     until: (condition, delay, timeout) => until(condition, delay, timeout > 0 ? timeout : 0),
     untilStrict, untilOrGiveUp,
-    scanFileRows, getFileIconSig,
+    scanFileRows, getFileIconSig, isVideoFileName,
     isFidDownloaded, isDownloading: () => downloadRunning,
     renameDlRecordNames,
     isPaused, setPaused, waitWhilePaused, isBridgeBusy,

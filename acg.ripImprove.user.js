@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.11.0
+// @version      1.11.1
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -722,6 +722,66 @@ function precomputeAirDatesGlobal() {
     if (changed) setValue('bangumiData', bd);
   } catch (e) { /* ignore */ }
 }
+
+/* ===== 每天 04:00 (UTC+8) 自动刷新表格显示 =====
+ * 场景：页面长期开着跨过 4 点（前一天打开、次日凌晨 4 点后还没刷新），
+ * 需要重算"今日"对应的日期并让表格跟着刷新：
+ *   - 重算每行 row._airDate（"今日"高亮判定、排序都依赖它）
+ *   - 重建已打开的编辑面板 → 恢复选中行/焦点格、重新排序、"今日"高亮刷新、记录列刷新
+ *   - 刷新顶部浮动条的"下次播出"倒计时
+ * 若面板当前未打开：只做轻量刷新（面板每次打开本身就会重新计算"今日"）。
+ */
+function _utc8DayStart(ts) {
+  return Math.floor((ts + 8 * _1h) / _1d) * _1d - 8 * _1h;
+}
+function _todayRefreshAt(ts) { return _utc8DayStart(ts) + 4 * _1h; }
+function _msUntilNextDailyRefresh() {
+  const now = Date.now();
+  let next = _todayRefreshAt(now);
+  if (next <= now) next += _1d;   /* 今天 4:00 已过 → 顺延到明天 4:00 */
+  return next - now;
+}
+
+function performDailyTableRefresh() {
+  if (!IS_ACGRIP_PAGE) return;
+  /* 1) 重算每行 _airDate：跨天后"今日"判定和排序都要跟着换 */
+  try { precomputeAirDatesGlobal(); } catch (e) { console.error('[dailyRefresh] airDate', e); }
+
+  /* 2) 已打开的编辑面板：清理旧实例 → 重建
+   *    重建会恢复选中行/焦点格，并重新排序、刷新"今日"高亮与记录列 */
+  const ov = _gmEditOverlay;
+  if (ov && ov.isConnected && ov.style.display !== 'none') {
+    try {
+      cleanupStalePanel();
+      showEditDialog();
+    } catch (e) { console.error('[dailyRefresh] rebuild panel', e); }
+  } else {
+    /* 面板未打开：仅刷新列表着色；下次打开时本身就会重新计算"今日" */
+    try { onHandleItems(setDisplayHighlight); } catch {}
+  }
+
+  /* 3) 顶部浮动条的"下次播出"倒计时也刷新一下 */
+  try { setTimeHover(); } catch {}
+}
+
+/* 异步循环：sleep 到下一个 04:00 → 刷新 → 继续
+ * 说明：
+ *   - sleep 的 ms 远大于 _1s，走的是 setTimeout 分支，无轮询、无 worker
+ *   - 每轮重算目标时刻，浏览器挂起 tab 延迟唤醒后恢复不会累积漂移
+ *   - 用 while(true) 而非 setInterval，避免上一次刷新没结束就被下一次触发 */
+(async function dailyRefreshLoop() {
+  if (!IS_ACGRIP_PAGE) return;
+  while (true) {
+    try {
+      await sleep(_msUntilNextDailyRefresh());
+      performDailyTableRefresh();
+    } catch (e) {
+      console.error('[dailyRefresh]', e);
+      /* 出异常也要继续，否则循环终止后再也不会刷新 */
+      await sleep(_1m);
+    }
+  }
+})();
 
 /* ===== 悬浮显示 ===== */
 function getDisplayHost() { return document.querySelector('header > .container') ?? document.body; }

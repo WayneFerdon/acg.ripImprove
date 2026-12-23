@@ -20,7 +20,7 @@
 // @grant        unsafeWindow
 // ==/UserScript==
 
-const _1s = 1000, _1m = 60 * _1s, _1h = 60 * _1m, _1d = 24 * _1h;
+const _1s = 1000, _1m = 60 * _1s, _1h = 60 * _1m, _1d = 24 * _1h, _1w = 7 * _1d;
 /* 运行中的脚本版本（面板里显示，方便确认油猴装的是哪一版） */
 const SCRIPT_VERSION = (() => {
   try { return (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || 'dev'; }
@@ -31,7 +31,7 @@ const timeOpt = { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', 
 const url2num = url => 1 * `${url ?? ''}`.replace('/t/', '');
 const WEEKDAY_LABEL = ['日七', '月一', '火二', '水三', '木四', '金五', '土六'];
 const KANJI_MONTH = { 1: '一', 4: '四', 7: '七', 10: '十' };
-const UPDATED_KEY = 'updated', LAST_KEY = 'last', BANGUMI_INTERVAL = 24 * 3600 * 1000;
+const UPDATED_KEY = 'updated', LAST_KEY = 'last', BANGUMI_INTERVAL = _1d;
 const DRAFT_KEY = 'acgrip_draft_edit';
 const IS_ACGRIP_PAGE = /acg\.rip/i.test(location.hostname);
 
@@ -229,7 +229,7 @@ function idToHref(v) {
 
 /* ===== 面板按钮的倒计时（悬浮 title） ===== */
 function fmtLeft(ms) {
-  const sec = Math.max(0, Math.floor(ms / 1000));
+  const sec = Math.max(0, Math.floor(ms / _1s));
   const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600),
         m = Math.floor((sec % 3600) / 60), s = sec % 60;
   if (d > 0) return `${d} 天 ${h} 小时`;
@@ -549,7 +549,7 @@ function loadDatas() {
  * 主记录在 subject 页标为「看过」时移入 trash.rows；
  * 延周推迟到实际取用时，若主记录已无对应名称再移入 trash.delayRows。
  * 两者都从正式记录中移除，因此显示/计算天然不参与；保留 TRASH_TTL_MS 后彻底删除。 */
-const TRASH_TTL_MS = 90 * 24 * 3600 * 1000; /* 3 个月 */
+const TRASH_TTL_MS = 90 * _1d; /* 3 个月 */
 
 function ensureTrash(bd) {
   if (!bd || typeof bd !== 'object' || Array.isArray(bd)) return null;
@@ -835,7 +835,7 @@ function bindDisplayPositioning(disp) {
   const schedule = () => { if (scheduled) return; scheduled = true; requestAnimationFrame(() => { scheduled = false; positionDisplay(disp); }); };
   window.addEventListener('resize', schedule);
   window.addEventListener('scroll', schedule, true);
-  setInterval(() => { schedule(); try { updateUnviewedCount(); } catch (e) {} }, 1000);
+  setInterval(() => { schedule(); try { updateUnviewedCount(); } catch (e) {} }, _1s);
 }
 
 /* ===== 未查看标记 ===== */
@@ -926,8 +926,8 @@ function toSimp(s) {
  * ⊘ 是开关：对已排除的条目再点一次 → 立刻按「未排除」显示与判定，
  * 同时记下取消时间，满 24 小时后才真正删除这条规则及其记录。 */
 const EXCLUDE_KEY = 'acgrip_exclude_rules';
-const EXCLUDE_TTL = 180 * _1d;
-const EXCLUDE_OFF_TTL = 24 * _1h;
+const EXCLUDE_TTL = 90 * _1d;
+const EXCLUDE_OFF_TTL = _1d;
 let excludeRules = null;
 let _excludeSaveTid = null;
 
@@ -1265,7 +1265,7 @@ function setTimeHover() {
     if (gap >= 1) opt.year = undefined;
     if (gap === 0) { [opt.hour, opt.minute, opt.second] = [undefined, undefined, undefined]; opt.year = '2-digit'; }
     timeObj.defaultHTML = timeObj.innerHTML;
-    timeObj.hoverHTML = `<span class="local" style="color:cyan">${new Date(timeObj.getAttribute('datetime') * 1000).toLocaleString('zh-CN', opt).replaceAll('/', '-')}</span>`;
+    timeObj.hoverHTML = `<span class="local" style="color:cyan">${new Date(timeObj.getAttribute('datetime') * _1s).toLocaleString('zh-CN', opt).replaceAll('/', '-')}</span>`;
     timeObj.addEventListener('mouseenter', () => { timeObj.innerHTML = timeObj.hoverHTML; });
     timeObj.addEventListener('mouseleave', () => { timeObj.innerHTML = timeObj.defaultHTML; });
   }
@@ -1329,7 +1329,7 @@ function collectUnmatchedSeedFromItem(item, title, href) {
   if (!item || !title || !href) return null;
   const id = (String(href).match(/\/t\/(\d+)/) || [])[1] || '';
   const timeEl = item.querySelector('time[datetime]');
-  const dt = timeEl ? Number(timeEl.getAttribute('datetime')) * 1000 : 0;
+  const dt = timeEl ? Number(timeEl.getAttribute('datetime')) * _1s : 0;
   const dhhmm = dt && !isNaN(dt) ? (timeToDHHMM(dt) || 0) : 0;
   return { id, href, title, datetime: dt || 0, dhhmm, ts: Date.now() };
 }
@@ -1576,7 +1576,7 @@ document.addEventListener('click', function (e) {
   if (key && !trackingItems[key]) {
     const timeEl = item.querySelector('time');
     if (timeEl) {
-      const dt = Number(timeEl.getAttribute('datetime')) * 1000;
+      const dt = Number(timeEl.getAttribute('datetime')) * _1s;
       if (dt && !isNaN(dt)) {
         const dhhmm = timeToDHHMM(dt);
         if (dhhmm) { trackingItems[key] = dhhmm; saveBangumiData(); loadDatas(); }
@@ -1631,7 +1631,7 @@ async function asyncDownloadTorrents() {
         if (key && !trackingItems[key]) {
           const timeEl = item.querySelector('time');
           if (timeEl) {
-            const dt = Number(timeEl.getAttribute('datetime')) * 1000;
+            const dt = Number(timeEl.getAttribute('datetime')) * _1s;
             if (dt && !isNaN(dt)) {
               const dhhmm = timeToDHHMM(dt);
               if (dhhmm) { trackingItems[key] = dhhmm; saveBangumiData(); }
@@ -1691,7 +1691,7 @@ async function downloadSince(sinceUrl, onlyRules = null) {
       if (key && !trackingItems[key]) {
         const timeEl = item.querySelector('time');
         if (timeEl) {
-          const dt = Number(timeEl.getAttribute('datetime')) * 1000;
+          const dt = Number(timeEl.getAttribute('datetime')) * _1s;
           if (dt && !isNaN(dt)) {
             const dhhmm = timeToDHHMM(dt);
             if (dhhmm) { trackingItems[key] = dhhmm; saveBangumiData(); }
@@ -1818,7 +1818,7 @@ async function autoReload() {
     /* 保留 2h 过渡窗口：刚过点的条目继续显示「已过 X」，逐步过渡到后续条目，
      * 避免最早未下载的一条把倒计时永久卡住。 */
     const delta = time + waitDuration - current;
-    return [i, t, delta <= 0 ? time + 7 * _1d + waitDuration - current : delta];
+    return [i, t, delta <= 0 ? time + _1w + waitDuration - current : delta];
   }
   function findNext(current) {
     /* 倒计时只针对"规则是纯文本或正则"的条目；
@@ -1897,7 +1897,7 @@ async function autoReload() {
     remain = previous - now + start;
     if (remain <= 0) { done = true; break; }
     const days = Math.floor(remain / _1h / 24);
-    const time = `${days ? days+'+' : ''}${Math.floor(remain % (24 * _1h) / _1h)}:${pad(Math.floor(remain % _1h / _1m))}:${pad(Math.floor(remain % _1m / _1s))}`;
+    const time = `${days ? days+'+' : ''}${Math.floor(remain % (_1d) / _1h)}:${pad(Math.floor(remain % _1h / _1m))}:${pad(Math.floor(remain % _1m / _1s))}`;
     const nextTimeDisplay = `${pad(Math.floor(nextTimeRaw / digits / digits), ' ')}-${pad(Math.floor(nextTimeRaw / digits) % digits)}:${pad(Math.floor(nextTimeRaw % digits))}`;
     document.title = (aired ? aired + '|' : '') + time;
     renderTimeText(disp.timeText, aired, '@' + last, [`${time} ${next} @ ${nextTimeDisplay}`]);
@@ -1934,8 +1934,8 @@ function showToast(msg) {
   t.textContent = msg;
   t.style.cssText = 'position:fixed;top:24px;left:50%;transform:translateX(-50%);z-index:10001;background:rgba(0,0,0,0.85);color:#eee;padding:6px 14px;border-radius:4px;font-size:12pt;pointer-events:none;opacity:1;transition:opacity .3s';
   document.body.appendChild(t);
-  setTimeout(() => { t.style.opacity = '0'; }, 1200);
-  setTimeout(() => { t.remove(); }, 1600);
+  setTimeout(() => { t.style.opacity = '0'; }, _1s);
+  setTimeout(() => { t.remove(); }, _1s);
 }
 
 /* ===== 辅助函数 ===== */
@@ -2044,7 +2044,7 @@ function parseDeltaDHHMM(raw) {
   const hh = Number(t.slice(1, 3));
   const mm = Number(t.slice(3, 5));
   if (!(hh >= 0 && hh <= 23) || !(mm >= 0 && mm <= 59)) return null;
-  return { d, hh, mm, ms: ((d * 24 + hh) * 60 + mm) * 60000 };
+  return { d, hh, mm, ms: ((d * 24 + hh) * 60 + mm) * _1m };
 }
 
 /* 取该行资源列"实际显示的时间"（DHHMM 数字），与写入格式解耦：
@@ -2390,7 +2390,7 @@ function buildInferredTimesFromCurrentPage() {
     const a = gE('.title .title a', item); if (!a) continue;
     const title = a.innerHTML.replace(/\s+/g, ' ');
     const timeEl = gE('time', item); if (!timeEl) continue;
-    const dt = Number(timeEl.getAttribute('datetime')) * 1000;
+    const dt = Number(timeEl.getAttribute('datetime')) * _1s;
     if (!dt || isNaN(dt)) continue;
     for (const key of pending) {
       if (matchTitleWithKey(title, key)) {
@@ -2422,7 +2422,7 @@ async function buildInferredTimes() {
     inferenceStatus = { ...inferenceStatus, phase: 'done', pending: 0, found: 0, page: 0, message: '全部命中缓存', scanning: false };
     return { ...inferredTimesCache };
   }
-  const oneWeekAgo = Date.now() - 7 * 24 * 3600 * 1000;
+  const oneWeekAgo = Date.now() - _1w;
   const remaining = new Set(stillPending);
   let page = 0, roundHits = 0;
   while (remaining.size && page < 50) {
@@ -2443,7 +2443,7 @@ async function buildInferredTimes() {
       const timeEl = gE('time', item);
       let dt = 0;
       if (timeEl) {
-        const t = Number(timeEl.getAttribute('datetime')) * 1000;
+        const t = Number(timeEl.getAttribute('datetime')) * _1s;
         if (t && !isNaN(t)) { dt = t; if (t < pageOldest) pageOldest = t; }
       }
       for (const key of [...remaining]) {
@@ -2612,12 +2612,12 @@ function getAirDate(row, parsed, delayGetter) {
     if (/^-?\d+(\.\d+)?$/.test(manualD)) delayDays = Number(manualD);
     else { const v = evalDelayFormula(manualD, row); if (Number.isFinite(v)) delayDays = v; }
   }
-  return new Date(startDate.getTime() + (duration + delayWeeks * 7 + delayDays) * 86400000);
+  return new Date(startDate.getTime() + (duration + delayWeeks * 7 + delayDays) * _1d);
 }
 function getAirDateAdjusted(row, delayGetter) {
   const airDate = getAirDate(row, null, delayGetter);
   if (!airDate) return null;
-  return new Date(airDate.getTime() - 4 * 3600 * 1000);
+  return new Date(airDate.getTime() - 4 * _1h);
 }
 function computeAirTimeText(row, parsed, delayGetter) {
   parsed = parsed ?? parseBGMID(row.BGMID);
@@ -2625,7 +2625,7 @@ function computeAirTimeText(row, parsed, delayGetter) {
   if (!airDate) return '';
   const houRaw = String(effective(row, '放送', parsed) ?? '').trim();
   const hasTime = houRaw !== '' && !isNaN(Number(houRaw)) && Number(houRaw) > 0;
-  const adjusted = hasTime ? new Date(airDate.getTime() - 4 * 3600 * 1000) : airDate;
+  const adjusted = hasTime ? new Date(airDate.getTime() - 4 * _1h) : airDate;
   const base = `${pad(adjusted.getMonth() + 1)}/${pad(adjusted.getDate())} ${WEEKDAY_LABEL[adjusted.getDay()]}`;
   if (!hasTime) return base;
   const hh = airDate.getHours(), mm = airDate.getMinutes();
@@ -2662,17 +2662,17 @@ function getBgLevel(airDate) {
   if (now < today4) today4.setDate(today4.getDate() - 1);
   const nowMs = now.getTime();
   const today4Ms = today4.getTime();
-  const tomorrow4Ms = today4Ms + 86400000;
+  const tomorrow4Ms = today4Ms + _1d;
   const t = airDate.getTime();
   if (t < today4Ms) return 0;
   if (t < nowMs) return 1;
-  if (t < tomorrow4Ms) return 2;
-  if (t < tomorrow4Ms + 1 * 86400000) return 3;
-  if (t < tomorrow4Ms + 2 * 86400000) return 4;
-  if (t < tomorrow4Ms + 3 * 86400000) return 5;
-  if (t < tomorrow4Ms + 4 * 86400000) return 6;
-  if (t < tomorrow4Ms + 5 * 86400000) return 7;
-  if (t < tomorrow4Ms + 6 * 86400000) return 8;
+  if (t < tomorrow4Ms + 0 * _1d) return 2;
+  if (t < tomorrow4Ms + 1 * _1d) return 3;
+  if (t < tomorrow4Ms + 2 * _1d) return 4;
+  if (t < tomorrow4Ms + 3 * _1d) return 5;
+  if (t < tomorrow4Ms + 4 * _1d) return 6;
+  if (t < tomorrow4Ms + 5 * _1d) return 7;
+  if (t < tomorrow4Ms + 6 * _1d) return 8;
   return 9;
 }
 
@@ -2863,7 +2863,7 @@ function upsertBgmInfoDisplay(info) {
   else el.removeAttribute('href');
   return el;
 }
-function waitForBgmInfoLine(subjectId, timeout = 8000, interval = 150) {
+function waitForBgmInfoLine(subjectId, timeout = 8 * _1s, interval = 150) {
   return bgHomeWaitForEl(() => {
     const host = document.querySelector('.nameSingle');
     if (!host) return null;
@@ -2987,12 +2987,12 @@ async function autoUpdateFromBangumi() {
   catch (e) {
     console.error('fetchBangumiHomeIds failed:', e);
     /* 网络失败：1 小时后再试，别把 24h 的计时直接耗掉 */
-    setUpdated({ bangumi: Date.now() - BANGUMI_INTERVAL + 3600 * 1000 });
+    setUpdated({ bangumi: Date.now() - BANGUMI_INTERVAL + _1h });
     return;
   }
   /* 没解析到「在看」模块：一行都不新增（宁可这次不加，也不能加错），1 小时后再试 */
   if (!homeResult.ok) {
-    setUpdated({ bangumi: Date.now() - BANGUMI_INTERVAL + 3600 * 1000 });
+    setUpdated({ bangumi: Date.now() - BANGUMI_INTERVAL + _1h });
     return;
   }
   const bd = getValue('bangumiData') ?? { rows: [], delay: { rows: [] } };
@@ -3093,12 +3093,12 @@ async function updateFromBangumiSubjectPage() {
   const subjectId = m[1];
 
   /* subject 页可能异步渲染：先等标题容器，再按统一规则解析并补上信息行。 */
-  await bgHomeWaitForEl(() => document.querySelector('.nameSingle'), 12000, 200);
+  await bgHomeWaitForEl(() => document.querySelector('.nameSingle'), 12 * _1s, 200);
   const info = parseBangumiSubject(document.documentElement.innerHTML, subjectId);
   upsertBgmInfoDisplay(info);
 
   /* 等待信息行就绪（兼容旧 BangumiHotkey 先插入的情况），以页面最终信息行为准回写。 */
-  const lineEl = await waitForBgmInfoLine(subjectId, 8000, 150);
+  const lineEl = await waitForBgmInfoLine(subjectId, 8 * _1s, 150);
   const lineText = (lineEl && (lineEl.textContent || '').trim()) || info.bgmText;
   const parsedLine = parseBgmInfoLine(lineText);
   const bgmText = parsedLine ? lineText : info.bgmText;
@@ -3125,7 +3125,7 @@ async function updateFromBangumiSubjectPage() {
       for (const row of removedRows) trash.rows.push({ removedAt: at, data: row });
       pruneExpiredTrash(bd, at);
       setValue('bangumiData', bd);
-      console.log('[SubjectPage] 已标为看过，移入脏数据区', subjectId, `(移除 ${removed} 行；保留 ${TRASH_TTL_MS / 86400000} 天)`,
+      console.log('[SubjectPage] 已标为看过，移入脏数据区', subjectId, `(移除 ${removed} 行；保留 ${TRASH_TTL_MS / _1d} 天)`,
         removedRows.map(r => `${r.规则 || ''} | ${r.BGMID || ''}`).join(' ; '));
       showToast(`已移除看过的条目（${removed} 行，保留 90 天可恢复）`);
     } else {
@@ -3869,7 +3869,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     if (ts > now) {
       /* 今天但时分超了 → 收到当前时刻；其它未来日期一律拒绝 */
       if (d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() && d.getDate() === today.getDate()) {
-        ts = now - 60 * 1000;
+        ts = now - _1m;
       } else return null;
     }
     if (now - ts > EXCLUDE_TTL) return null;                           /* 超过 180 天会被自动清理 */
@@ -4076,7 +4076,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
       excludeRules = null;                                        /* 丢掉缓存，重新读存储 */
       try { loadExcludes(); } catch (e) { console.error('[exclude] poll load', e); return; }
       renderExcludeRuleTable(true);
-    }, 1200);
+    }, _1s);
   }
   function stopExcludePoll() {
     if (_excludePollTid) { clearInterval(_excludePollTid); _excludePollTid = null; }
@@ -4087,7 +4087,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     if (_autoTitleTid) return;
     const tick = () => { try { updatePanelAutoTitles(dialog); } catch (e) { console.error('[panel] title', e); } };
     tick();
-    _autoTitleTid = setInterval(tick, 1000);
+    _autoTitleTid = setInterval(tick, _1s);
   }
   function stopAutoTitleTimer() {
     if (_autoTitleTid) { clearInterval(_autoTitleTid); _autoTitleTid = null; }
@@ -6843,7 +6843,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
   }
 
   function makeDayDivider(d) {
-    const d4 = new Date(d.getTime() + 4 * 3600 * 1000);
+    const d4 = new Date(d.getTime() + 4 * _1h);
     return makeDividerRow(
       `[${pad(d4.getMonth() + 1)}${pad(d4.getDate())} ${WEEKDAY_LABEL[d4.getDay()]}]`,
       getBgByDate(d4)
@@ -6890,7 +6890,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
 
     const today = align4(new Date());
     const todayKey = dateKey(today);
-    const endKey = dateKey(new Date(today.getTime() + 7 * 86400000));
+    const endKey = dateKey(new Date(today.getTime() + _1w));
     const curM = today.getMonth() + 1;
     const curQStart = [1, 4, 7, 10][Math.floor((curM - 1) / 3)];
     let qm = curQStart, qy = today.getFullYear();
@@ -6902,7 +6902,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
       for (const k of pastKeys) { for (const tr of rowsByDate.get(k)) frag.appendChild(tr); rowsByDate.delete(k); }
     }
     const points = [];
-    for (let i = 0; i <= 7; i++) points.push({ type: 'day', date: new Date(today.getTime() + i * 86400000) });
+    for (let i = 0; i <= 7; i++) points.push({ type: 'day', date: new Date(today.getTime() + i * _1d) });
     for (const q of quarters) {
       const dk = dateKey(q.date);
       if (dk >= todayKey && dk <= endKey) points.push({ type: 'quarter', date: q.date, year: q.year, month: q.month });
@@ -8029,7 +8029,7 @@ function bgErr(...args) { console.error(BG_LOG_TAG, ...args); }
 const BG_HOME_HOST_RE = /^(?:www\.)?(?:bangumi\.tv|bgm\.tv)$/i;
 function isBangumiHomeHost() { return BG_HOME_HOST_RE.test(location.hostname); }
 
-async function bgHomeWaitForEl(getter, timeout = 8000, interval = 200) {
+async function bgHomeWaitForEl(getter, timeout = 8 * _1s, interval = 200) {
   const start = Date.now();
   for (;;) {
     let el = null;
@@ -8177,7 +8177,7 @@ function bgHomeFindEpisodeLink(listEl, targets) {
   return null;
 }
 
-async function bgHomeWaitListAndPrgText(listGetter, prgGetter, timeout = 5000, interval = 150, graceMs = 800) {
+async function bgHomeWaitListAndPrgText(listGetter, prgGetter, timeout = 5 * _1s, interval = 150, graceMs = 800) {
   const start = Date.now();
   let listEl = null, prgInput = null, firstFoundAt = 0;
 
@@ -8220,7 +8220,7 @@ async function bgHomeHoverAndClickWatchedTill(a, subjectId = '', subjName = '') 
     const box = tip.querySelector('#prginfo_' + epId);
     if (!box || box.style.display === 'none') return null;
     return box;
-  }, 4000, 100);
+  }, 4 * _1s, 100);
 
   if (!inner) {
     bgWarn(`hover: id=${subjectId} 集数=${(a.textContent || '').trim()} epid=${epId} → cluetip 未出现，尝试从隐藏 prginfo 中取 WatchedTill`);
@@ -8361,7 +8361,7 @@ async function bgHomeExecuteGrid(item) {
       () => grid.querySelector('ul.prg_list'),
       () => grid.querySelector('form[name="merge"] .prgText input[name="watchedeps"]') ||
             grid.querySelector('form[name="merge"] input[name="watchedeps"]'),
-      5000, 150, 800
+      5 * _1s, 150, 800
     );
     listEl = w.listEl;
     prgInput = w.prgInput;
@@ -8399,7 +8399,7 @@ async function bgHomeExecuteGrid(item) {
                                      grid.querySelector('form[name="merge"] input[name="watchedeps"]') ||
                                      document.querySelector('.panelProgress .prgText input[name="watchedeps"]') ||
                                      document.querySelector('.panelProgress input[name="watchedeps"]'),
-                                     2000, 150);
+                                     2 * _1s, 150);
   }
   if (!prgInput) { bgWarn(tag, baseInfo, `→ ❌ 兜底失败：prgText 输入框始终未出现`); return { status: 'fail', reason: 'no-prgtext-input', subjectId }; }
 
@@ -8427,7 +8427,7 @@ async function bgSubjectProcess() {
   const tag = `[subject ${subjectId}]`;
 
   await bgHomeWaitForEl(() => document.querySelector('.subject_prg ul.prg_list') ||
-                        document.querySelector('.panelProgress'), 8000, 200);
+                        document.querySelector('.panelProgress'), 8 * _1s, 200);
 
   const nameEl = document.querySelector('h1.nameSingle a') ||
         document.querySelector('.nameSingle a[href^="/subject/"]');
@@ -8442,7 +8442,7 @@ async function bgSubjectProcess() {
     () => document.querySelector('.panelProgress .prgText input[name="watchedeps"]') ||
     document.querySelector('.panelProgress input[name="watchedeps"]') ||
     document.querySelector('form[name="merge"] input[name="watchedeps"]'),
-    5000, 150, 800
+    5 * _1s, 150, 800
   );
   let prgInput = prgInputInitial;
 
@@ -8503,7 +8503,7 @@ async function bgSubjectProcess() {
                                      document.querySelector('.panelProgress .prgText input[name="watchedeps"]') ||
                                      document.querySelector('.panelProgress input[name="watchedeps"]') ||
                                      document.querySelector('form[name="merge"] input[name="watchedeps"]'),
-                                     2000, 150);
+                                     2 * _1s, 150);
   }
   if (!prgInput) { bgWarn(baseInfo, `→ ❌ 兜底失败：prgText 输入框始终未出现`); return; }
 
@@ -8530,7 +8530,7 @@ async function runBangumiHomeAutoMark() {
 
   const col = await bgHomeWaitForEl(
     () => document.getElementById('cloumnSubjectInfo'),
-    12000, 300
+    12 * _1s, 300
   );
   if (!col) {
     bgWarn('等待 #cloumnSubjectInfo 超时（12s），放弃');
@@ -8539,7 +8539,7 @@ async function runBangumiHomeAutoMark() {
   bgLog('已找到 #cloumnSubjectInfo，等侧栏渲染…');
 
   /* 列表是异步渲染的：整页统一等一次，之后同步收集，避免"每行各等一遍" */
-  await bgHomeWaitForEl(() => col.querySelector('.epGird'), 12000, 150);
+  await bgHomeWaitForEl(() => col.querySelector('.epGird'), 12 * _1s, 150);
 
   loadDatas();
   {
@@ -8560,7 +8560,7 @@ async function runBangumiHomeAutoMark() {
   await bgHomeWaitForEl(
     () => col.querySelector('.epGird ul.prg_list') ||
           col.querySelector('.epGird form[name="merge"] input[name="watchedeps"]'),
-    8000, 150
+    8 * _1s, 150
   );
 
   /* ===== 阶段 1：集中判断（同步、不点击、不延时） ===== */

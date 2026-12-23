@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.11.1
-// @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（⊘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
+// @version      1.11.2
+// @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
 // @include      /^https?:\/\/(?:www\.)?(?:bgm|bangumi)\.tv\/subject\/\d+\/?$/
@@ -918,12 +918,12 @@ function toSimp(s) {
 }
 
 /* ===== 排除规则（只作用于「未查看」，不影响 torrent 下载） =====
- * 列表页每行「下载」按钮旁新增 ⊘：把该条标题转成正则加进排除列表；
+ * 列表页每行「下载」按钮旁新增 ✘：把该条标题转成正则加进排除列表；
  * 转换时把所有连续数字换成 \d+，于是同一部番的 07/08/12 都命中同一条规则；
  * 命中排除、或已经下载过的条目不再算「未查看」，未查看边界会自动后移；
  * 下载流程完全不看排除列表 —— 该下的照旧下。
  * 生效中的规则每命中一次刷新时间，超过 180 天没再命中就整条删掉。
- * ⊘ 是开关：对已排除的条目再点一次 → 立刻按「未排除」显示与判定，
+ * ✘ 是开关：对已排除的条目再点一次 → 立刻按「未排除」显示与判定，
  * 同时记下取消时间，满 24 小时后才真正删除这条规则及其记录。 */
 const EXCLUDE_KEY = 'acgrip_exclude_rules';
 const EXCLUDE_TTL = 90 * _1d;
@@ -955,7 +955,7 @@ function loadExcludes() {
 }
 
 /* 编辑面板开着时刷新规则表。force=true 时忽略「正在输入就不重建」的保护，
- * 用于页面上点了 ⊘ 之后强制同步（此时输入框已经失焦并提交过了）。 */
+ * 用于页面上点了 ✘ 之后强制同步（此时输入框已经失焦并提交过了）。 */
 function refreshExcludeTableInOverlay(force = false) {
   const ov = _gmEditOverlay;
   if (!ov || !ov.isConnected || ov.style.display === 'none') return;
@@ -1046,12 +1046,31 @@ function matchExcludeRule(title, touch = true) {
   return rule;
 }
 
+function matchViewed(id) {
+  let list = getValue('viewedList', true) ?? [];
+  return list.includes(id);
+}
+
 /* 取消排除：立即失效（显示/边界都不再生效），记录留到 24 小时后由 pruneExcludes 删除 */
 function deactivateExcludeRule(rule) {
   if (!rule) return false;
   rule.offAt = Date.now();
   saveExcludes();
   return true;
+}
+
+function updateViewed(id) {
+  let list = getValue('viewedList', true) ?? [];
+  let toRemove;
+  if (id) {
+    if (!list.includes(id)) {
+      list.push(id);
+    } else {
+      toRemove = id;
+    }
+  }
+  setValue('viewedList', list.filter(x => x !== toRemove && x > url2num(lastViewed)));
+  refreshExcludeTableInOverlay();
 }
 
 /* 24 小时内再点一次：恢复为生效 */
@@ -1104,6 +1123,7 @@ function syncViewedBoundary() {
 
   let boundary = cur, advanced = 0;
   for (const row of rows) {
+    if (matchViewed(row.n)) continue;
     if (row.n <= boundary) continue;
     const { found } = matchTitle(row.title);
     if (!isDownloaded(found, row.href) && !matchExcludeRule(row.title)) break;
@@ -1115,6 +1135,7 @@ function syncViewedBoundary() {
   if (!next) return 0;
   lastViewed = next;
   saveLastData();
+  updateViewed();
   updateViewedButton();
   console.log(`[未查看] 边界后移 ${advanced} 条 → ${next}`);
   return advanced;
@@ -1152,24 +1173,27 @@ function isInUnviewedRegion(href) {
   return n > v;
 }
 
-/* 每行「下载」按钮旁的 ⊘：排除 / 取消排除 开关 */
-function ensureExcludeButton(item) {
-  if (!item || item.ownerDocument !== document) return null;
+function decorateButtons(item, title, href, strongColor = false) {
+  if (!item || item.ownerDocument !== document) return;
   const action = item.querySelector('td.action') || item.querySelector('.action');
-  if (!action) return null;
-  let btn = action.querySelector('.acgrip-exclude-btn');
-  if (btn) return btn;
-  btn = cE('button');
-  btn.type = 'button';
-  btn.className = 'acgrip-exclude-btn';
-  btn.textContent = '⊘';
-  btn.style.cssText = 'margin-left:6px;padding:1px 5px;font-size:12px;line-height:1.2;background:transparent;border:1px solid #666;border-radius:3px;color:#999;cursor:pointer;vertical-align:middle;';
-  btn.addEventListener('click', (e) => {
-    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+  action.style.cssText += 'white-space:nowrap;';
+  const viewBtn = ensureViewButton(item, action);
+  const btn = ensureExcludeButton(item, action);
+
+
+/* 每行「下载」按钮旁的 ✔ */
+function ensureViewButton(item, action) {
+  const id = url2num(gE('.title .title a', item)?.getAttribute('href'));
+  const btn = ensureItemButton(item, action, 'view', '✔', () => updateViewed(id));
+  btn.style.color = (matchViewed(id) || url2num(lastViewed) >= id) ? '#999' : 'green';
+}
+
+/* 每行「下载」按钮旁的 ✘：排除 / 取消排除 开关 */
+function ensureExcludeButton(item, action) {
+  const btn = ensureItemButton(item, action, 'exclude', '✘', () => {
     const a = item.querySelector('.title .title a');
     const title = a ? a.innerHTML.replace(/\s+/g, ' ') : '';
     if (!title) return;
-
     const active = matchExcludeRule(title, false);
     if (active) {
       /* 已排除 → 取消：立刻按未排除显示与判定，记录 24 小时后才删 */
@@ -1182,33 +1206,22 @@ function ensureExcludeButton(item) {
         showToast(`已重新排除：${offRule.re}`);
       } else {
         const rule = addExcludeRule(title);
-        if (!rule) return;
+        if (!rule) return true;
         showToast(`已排除：${rule.re}`);
       }
     }
-    const moved = syncViewedBoundary();
-    /* 分屏时面板和页面同时可见：点完页面上的 ⊘ 立刻把面板里的规则表同步过来 */
-    refreshExcludeTableInOverlay(true);
-    onHandleItems(setDisplayHighlight);
-    if (moved) showToast(`未查看边界后移 ${moved} 条`);
   });
-  action.appendChild(btn);
-  return btn;
-}
 
-function decorateExclude(item, title, href, strongColor = false) {
-  if (!item || item.ownerDocument !== document) return;
-  const btn = ensureExcludeButton(item);
   const hit = title ? matchExcludeRule(title, false) : null;
   /* 文字配色：只有「未查看区间内」的排除才用排除样式；
    * 早于最旧未查看的条目已经翻篇，按正常的已查看/已下载配色显示。
    * 红/紫（需要下载 / 已下载待下）优先于排除 —— 这两种颜色代表「要动手」，
-   * 不能被排除的灰色样式盖掉；是否已排除看 ⊘ 的颜色。 */
+   * 不能被排除的灰色样式盖掉；是否已排除看 ✘ 的颜色。 */
   const mark = !!hit && isInUnviewedRegion(href) && !strongColor;
   item.classList.toggle('acgrip-excluded', mark);
   if (mark) item.style.opacity = '0.55'; else item.style.removeProperty('opacity');
   if (!btn) return;
-  /* ⊘ 的颜色表示「可点」而不是「已排除」：
+  /* ✘ 的颜色表示「可点」而不是「已排除」：
    *   还没排除 → 红色（可以点它排除）；已在排除列表 → 灰色（再点是取消）。
    * 行文字配色只受「未查看区间」与红/紫状态色影响。 */
   btn.style.color = hit ? '#999' : '#e06c75';
@@ -1216,10 +1229,34 @@ function decorateExclude(item, title, href, strongColor = false) {
   btn.title = !hit
     ? '把这条加入排除列表（数字自动换成 \\d+）：该条不再算「未查看」，但不影响 torrent 下载'
     : (mark
-        ? `已排除：${hit.re}\n点击改为「未排除」（显示与判定立即生效，24 小时后删除该规则）`
-        : strongColor
-          ? `已在排除列表，但该条需要下载，保留红/紫配色（只看 ⊘ 判断是否排除）\n${hit.re}\n点击可取消排除`
-          : `已在排除列表（该条早于最旧未查看，文字按已查看样式显示）\n${hit.re}\n点击可取消排除`);
+       ? `已排除：${hit.re}\n点击改为「未排除」（显示与判定立即生效，24 小时后删除该规则）`
+       : strongColor
+       ? `已在排除列表，但该条需要下载，保留红/紫配色（只看 ✘ 判断是否排除）\n${hit.re}\n点击可取消排除`
+       : `已在排除列表（该条早于最旧未查看，文字按已查看样式显示）\n${hit.re}\n点击可取消排除`);
+}
+
+  function ensureItemButton(item, action, type, context, onclick) {
+    if (!item || item.ownerDocument !== document || !action) return null;
+    if (!action) return null;
+    const classname = `acgrip-${type}-btn`;
+    let btn = action.querySelector('.'+classname);
+    if (btn) return btn;
+    btn = cE('button');
+    btn.type = 'button';
+    btn.className = classname;
+    btn.textContent = context;
+    btn.style.cssText = 'padding-bottom:5px;font-size:15px;line-height:1.2;background:transparent;border:0;color:#999;cursor:pointer;vertical-align:middle;';
+    btn.addEventListener('click', (e) => {
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      if (onclick()) return;
+      const moved = syncViewedBoundary();
+      onHandleItems(setDisplayHighlight);
+      if (moved) showToast(`未查看边界后移 ${moved} 条`);
+    });
+    action.appendChild(btn);
+    action.appendChild(gE('a', action));
+    return btn;
+  }
 }
 
 /* 菜单：查看 / 删除排除规则 */
@@ -1280,7 +1317,7 @@ function setDisplayHighlight({ item, found, href, title, oldestUnviewedHref }) {
     if (color) el.style.color = color;
     else el.style.removeProperty('color');
   }
-  try { decorateExclude(item, title, href, strongColor); } catch (e) { console.error('[exclude] decorate', e); }
+  try { decorateButtons(item, title, href, strongColor); } catch (e) { console.error('[exclude] decorate', e); }
   function getColor() {
     switch (true) {
       /* 「未查看」的最旧一条优先标浅蓝：它是继续浏览的起点，不能被番组状态色盖掉 */
@@ -4066,7 +4103,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
   renderExcludeRuleTable();
   overlay._refreshExcludeTable = renderExcludeRuleTable;
   /* 兜底轮询：面板开着时，只要存储里的规则变了就重建一次。
-   * 覆盖「另一标签页点 ⊘」「GM 值变更事件没触发」「上一次刷新被输入焦点挡掉」等情况。 */
+   * 覆盖「另一标签页点 ✘」「GM 值变更事件没触发」「上一次刷新被输入焦点挡掉」等情况。 */
   function startExcludePoll() {
     if (_excludePollTid) return;
     _excludePollTid = setInterval(() => {
@@ -8637,6 +8674,6 @@ if (isBangumiHomeHost()) {
 }
 /* 启动：必须放在所有模块级 let/const 之后。
  * 早于声明调用会落进暂时性死区（TDZ）—— 之前 onHandle() 写在文件开头，
- * 首次加载时 decorateExclude 抛 "Cannot access 'excludeRules' before initialization"，
+ * 首次加载时 decorateButtons 抛 "Cannot access 'excludeRules' before initialization"，
  * 被 try/catch 吞掉，表现就是「刷新后排除样式不生效，只有按钮」。 */
 onHandle();

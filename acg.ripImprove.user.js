@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.11.2
+// @version      1.11.3
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -1123,10 +1123,9 @@ function syncViewedBoundary() {
 
   let boundary = cur, advanced = 0;
   for (const row of rows) {
-    if (matchViewed(row.n)) continue;
     if (row.n <= boundary) continue;
     const { found } = matchTitle(row.title);
-    if (!isDownloaded(found, row.href) && !matchExcludeRule(row.title)) break;
+    if (!isDownloaded(found, row.href) && !matchExcludeRule(row.title) && !matchViewed(row.n)) break;
     boundary = row.n;
     advanced++;
   }

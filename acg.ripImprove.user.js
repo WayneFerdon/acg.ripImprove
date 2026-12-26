@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.2
+// @version      1.12.3
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -90,9 +90,14 @@ function spaUiRestoreNow() {
   if (!IS_ACGRIP_PAGE) return;
   if (!document.body) { spaUiScheduleRestore(200); return; }
   try {
-    /* 时间浮标：挂在 header 上（新版内联到控制台左侧），body 被替换后会失联 */
-    if (display && !display.isConnected) mountDisplay(display);
+    /* 时间浮标：挂在 header 上（新版内联到控制台左侧）。新版 Vue 路由切换会 patch 掉
+     * 插进 header 的浮标节点 → 这里检测失联/位置错误并重挂（ensureDisplayMounted）。 */
+    try { ensureDisplayMounted(); } catch (e) { console.error('[spaUiRestore] display', e); }
     if (display) positionDisplay(display);
+    /* 新版 Vue SPA 路由切换只替换 #app 内部 DOM（document.body 未变），新渲染的列表行
+     * 没有着色 —— 整份列表都要重画一遍（颜色/✔✘ 按钮/未查看徽标）。 */
+    try { onHandleItems(setDisplayHighlight); } catch (e) { console.error('[spaUiRestore] recolor', e); }
+    try { setTimeHover(); } catch {}
     /* 编辑面板：旧实例已随旧 body 一起被丢弃，整体重建（重建时会恢复选中行/焦点格） */
     const needReopen = spaUiPanelShouldReopen();     /* 必须在清引用之前判断 */
     if (needReopen) {
@@ -122,8 +127,56 @@ function spaUiRestoreTick(force) {
   for (const ev of SPA_NAV_EVENTS) {
     document.addEventListener(ev, () => { try { spaUiRestoreTick(true); } catch (e) { console.error('[spaUiRestore]', e); } }, true);
   }
+  /* 新版 Vue SPA 路由切换用 history.pushState/replaceState（不触发 popstate）：
+   * 包装这两个方法，在跳转发生后排一次恢复（重挂浮标 + 重画列表高亮）。 */
+  try {
+    for (const fn of ['pushState', 'replaceState']) {
+      const orig = history[fn];
+      if (typeof orig !== 'function') continue;
+      history[fn] = function patched(...args) {
+        const ret = orig.apply(this, args);
+        try { spaUiRestoreTick(true); } catch (e) { console.error('[spaUiRestore] history', e); }
+        return ret;
+      };
+    }
+  } catch (e) { console.error('[spaUiRestore] hook history', e); }
   /* 首次（等同页面加载完）也走同一条恢复路径 */
   spaUiRestoreTick(true);
+})();
+/* 列表 DOM 变化监听：新版 Vue 路由切换只替换 #app 内部 DOM（documentElement 的直接子节点
+ * 不变），原来的 MutationObserver 捕捉不到 → 切换页面后条目不再着色。
+ * 这里额外观察 body 子树，只在「行元素 (article/tr) 增删」时节流重画高亮并守护浮标挂载。 */
+(function setupListMutationWatch() {
+  if (!IS_ACGRIP_PAGE) return;
+  if (typeof MutationObserver === 'undefined') return;
+  const hasRow = (muts) => {
+    const hit = (node) => node && node.nodeType === 1 &&
+      ((node.matches && node.matches('article, tr')) || (node.querySelector && node.querySelector('article, tr')));
+    for (const m of muts) {
+      for (const n of m.addedNodes) if (hit(n)) return true;
+      for (const n of m.removedNodes) if (hit(n)) return true;
+    }
+    return false;
+  };
+  let refreshTimer = null;
+  const scheduleRefresh = () => {
+    if (refreshTimer) return;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      try { ensureDisplayMounted(); } catch {}
+      try { onHandleItems(setDisplayHighlight); } catch (e) { console.error('[listWatch]', e); }
+      try { setTimeHover(); } catch {}
+      try { updateUnviewedCount(); } catch {}
+    }, 80);
+  };
+  const start = () => {
+    const root = document.body || document.documentElement;
+    if (!root) return;
+    new MutationObserver((muts) => { if (hasRow(muts)) scheduleRefresh(); })
+      .observe(root, { childList: true, subtree: true });
+  };
+  if (document.body) start();
+  else document.addEventListener('DOMContentLoaded', start, { once: true });
 })();
 /* ===== 非 acg.rip 页面：注入打开编辑面板的按钮 ===== */
 (function setupExternalPanelButton() {
@@ -843,6 +896,22 @@ function getDisplayHost() {
 }
 function getNcpLink() { return document.querySelector('header a[href="/ncp/"]'); }
 function isInlineDisplay() { return !document.getElementById('session-bar') && !!getNcpLink(); }
+/* 浮标（及其时间文本）的样式：新版内联进 header 随顶部栏固定，旧版 fixed 单独悬浮。 */
+function applyDisplayMode(disp, inline) {
+  if (!disp) return;
+  disp.style.cssText = inline
+    /* 新版内联进 header：随 sticky 顶部栏一起固定，不单独悬浮 */
+    ? 'position:static;flex:0 0 auto;display:inline-flex;flex-direction:row;align-items:center;gap:6px;background:rgba(0,0,0,0.6);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-family:monospace;line-height:1.4;cursor:pointer;white-space:pre;max-width:100%;min-width:0;'
+    /* 旧版：单独悬浮在 header 右侧 */
+    : 'z-index: 2000;position:fixed;z-index:9998;display:inline-flex;flex-direction:row;align-items:center;gap:6px;background:rgba(0,0,0,0.6);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-family:monospace;line-height:1.4;cursor:pointer;white-space:pre';
+}
+function applyTimeTextMode(timeText, inline) {
+  if (!timeText) return;
+  /* 内联进 header 时用较小的最小宽（header 宽 1152 内要放 logo+导航+控制台），
+   * 旧版单独悬浮维持 320px 更易读。 */
+  timeText.style.cssText = 'white-space:pre; text-align:left; display:flex; flex-direction:column; align-items:stretch; '
+    + (inline ? 'min-width:0; max-width:min(60vw, 560px); overflow:hidden;' : 'min-width:320px;');
+}
 /* 把浮标挂到正确位置：新版内联到「控制台」链接前，旧版追加进 header 容器。 */
 function mountDisplay(disp) {
   if (!disp) return;
@@ -856,17 +925,28 @@ function mountDisplay(disp) {
   const host = getDisplayHost();
   if (host) host.appendChild(disp);
 }
+/* 浮标守护：新版 Vue 路由切换会 patch 掉插进 header 的浮标（节点脱离文档），
+ * 或初次渲染时浮标落在了错误位置。这里检测并重新挂载/纠正样式。 */
+function ensureDisplayMounted() {
+  if (!display) return;
+  const ncp = getNcpLink();
+  if (ncp) {
+    /* 新版：应紧挨「控制台」链接左侧、且为内联样式（position:static） */
+    if (ncp.previousElementSibling !== display || display.style.position !== 'static') {
+      applyDisplayMode(display, true);
+      applyTimeTextMode(display.timeText, true);
+      mountDisplay(display);
+    }
+  } else if (!display.isConnected) {
+    mountDisplay(display);
+  }
+}
 function getDisplay() {
   if (display?.isConnected) { positionDisplay(display); return display; }
   display = cE('span');
   display.id = 'acgrip-display';
   const inline = isInlineDisplay();
-  display.style.cssText = (inline
-    /* 新版内联进 header：随 sticky 顶部栏一起固定，不单独悬浮 */
-    ? 'position:static;flex:0 0 auto;display:inline-flex;flex-direction:row;align-items:center;gap:6px;background:rgba(0,0,0,0.6);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-family:monospace;line-height:1.4;cursor:pointer;white-space:pre;max-width:100%;'
-    /* 旧版：单独悬浮在 header 右侧 */
-    : 'z-index: 2000;position:fixed;z-index:9998;display:inline-flex;flex-direction:row;align-items:center;gap:6px;background:rgba(0,0,0,0.6);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-family:monospace;line-height:1.4;cursor:pointer;white-space:pre')
-    + (inline ? 'min-width:0;' : '');
+  applyDisplayMode(display, inline);
   display.title = '点击编辑GM存储数据（Ctrl+点击清空推断缓存）';
   display.addEventListener('click', showEditDialog);
   display.addEventListener('click', (e) => {
@@ -889,10 +969,7 @@ function getDisplay() {
   display.appendChild(unviewedCount);
   const timeText = cE('div');
   timeText.id = 'acgrip-time-text';
-  /* 内联进 header 时用较小的最小宽（header 宽 1152 内要放 logo+导航+控制台），
-   * 旧版单独悬浮维持 320px 更易读。 */
-  timeText.style.cssText = 'white-space:pre; text-align:left; display:flex; flex-direction:column; align-items:stretch; '
-    + (inline ? 'min-width:0; max-width:min(60vw, 560px); overflow:hidden;' : 'min-width:320px;');
+  applyTimeTextMode(timeText, inline);
   display.appendChild(timeText);
   display.timeText = timeText;
   if (inline) {
@@ -924,7 +1001,12 @@ function bindDisplayPositioning(disp) {
   const schedule = () => { if (scheduled) return; scheduled = true; requestAnimationFrame(() => { scheduled = false; positionDisplay(disp); }); };
   window.addEventListener('resize', schedule);
   window.addEventListener('scroll', schedule, true);
-  setInterval(() => { schedule(); try { updateUnviewedCount(); } catch (e) {} }, _1s);
+  setInterval(() => {
+    /* Vue 可能 patch 掉插进 header 的浮标：每次 tick 检查一次并重新挂载 */
+    try { ensureDisplayMounted(); } catch {}
+    schedule();
+    try { updateUnviewedCount(); } catch (e) {}
+  }, _1s);
 }
 
 /* ===== 未查看标记 ===== */
@@ -1414,18 +1496,21 @@ function getRowDatetimeMs(item) { return parseRowDatetime(item ? item.querySelec
 function setTimeHover() {
   for (const timeObj of gE('time', 'all')) {
     if (gE('.local', timeObj)) continue;
+    const dt = parseRowDatetime(timeObj);
+    if (!dt) continue;
+    timeObj.defaultHTML = timeObj.innerHTML;
+    /* 已绑定过（SPA 重画会反复调用 setTimeHover）：只刷新 defaultHTML，避免重复挂监听 */
+    if (timeObj._acgripHoverBound) continue;
     const gap = timeObj.innerHTML.match(`(分)|(时)|(天)|(月)|(年)`)?.reverse().findIndex(x => x);
     let opt = JSON.parse(JSON.stringify(timeOpt));
     if (gap >= 3) opt.day = undefined;
     if (gap >= 2) opt.month = undefined;
     if (gap >= 1) opt.year = undefined;
     if (gap === 0) { [opt.hour, opt.minute, opt.second] = [undefined, undefined, undefined]; opt.year = '2-digit'; }
-    const dt = parseRowDatetime(timeObj);
-    if (!dt) continue;
-    timeObj.defaultHTML = timeObj.innerHTML;
     timeObj.hoverHTML = `<span class="local" style="color:cyan">${new Date(dt).toLocaleString('zh-CN', opt).replaceAll('/', '-')}</span>`;
     timeObj.addEventListener('mouseenter', () => { timeObj.innerHTML = timeObj.hoverHTML; });
     timeObj.addEventListener('mouseleave', () => { timeObj.innerHTML = timeObj.defaultHTML; });
+    timeObj._acgripHoverBound = true;
   }
 }
 

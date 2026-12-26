@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.0
+// @version      1.12.1
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -680,8 +680,47 @@ function saveBangumiData() {
 }
 
 /* ===== onHandle ===== */
+/* 全局样式（一次性注入 <head>）：
+ * 新版（Vue）article.grid 的最后一列（操作区）固定 6.5rem，.post-actions 又写了 md:w-24(96px)，
+ * 放入 ✔/✘ 后放不下被挤出框外。这里把操作列加宽、操作区改为自适应宽，
+ * 标题列（minmax(0,1fr)）相应收窄 —— 即「缩小标题列以适配」。 */
+let _acgripGlobalStyleInjected = false;
+function ensureGlobalStyle() {
+  if (_acgripGlobalStyleInjected) return;
+  const host = document.head || document.documentElement;
+  if (!host) return;
+  const st = cE('style');
+  st.id = 'acgrip-global-style';
+  st.textContent = `
+    /* 新版 article 卡片：操作列加宽到能容纳 5 个元素（复制磁链/✔/种子/✘/磁链）
+     * 用 :has(.post-actions) 而不写 Vue scoped 的 data-v-xxxx（hash 随构建变化）。 */
+    article:has(.post-actions) {
+      grid-template-columns: 8rem minmax(0, 1fr) 5.5rem auto !important;
+    }
+    article .post-actions,
+    article .post-actions.md\\:w-24 {
+      width: auto !important;
+      min-width: 0 !important;
+      gap: 2px !important;
+    }
+    /* 原生「复制磁链/种子/磁链」按钮保持站点原尺寸（md:size-8），不压扁；
+     * 注入的 ✔/✘ 保持自适应文字宽度。 */
+    article .post-actions > button.acgrip-view-btn,
+    article .post-actions > button.acgrip-exclude-btn {
+      flex: 0 0 auto;
+      width: auto !important;
+      height: auto !important;
+      padding: 0 2px !important;
+    }
+    article .post-actions > .sr-only { order: 99; }
+  `;
+  host.appendChild(st);
+  _acgripGlobalStyleInjected = true;
+}
+
 function onHandle() {
   loadInferredCache();
+  try { ensureGlobalStyle(); } catch (e) { console.error('[globalStyle]', e); }
   try { autoReload().catch(e => console.error('autoReload error:', e)); } catch (e) { console.error(e); }
   onHandleItems(setDisplayHighlight);
   /* 已下载 / 已排除的条目不该占着「未查看」，边界先推到位再刷一次颜色 */
@@ -783,8 +822,27 @@ function performDailyTableRefresh() {
   }
 })();
 
-/* ===== 悬浮显示 ===== */
-function getDisplayHost() { return document.querySelector('header > .container') ?? document.body; }
+/* ===== 悬浮显示 =====
+ * 旧版（Bootstrap）：header.navbar > .container，导航栏右侧有 #session-bar。
+ * 新版（Vue，2026-12）：header.sticky > div.mx-auto，没有 .container 也没有 #session-bar。
+ *   浮标若挂在 body 上、只是 position:fixed，会被 #app 内部 sticky header（z-30）遮挡；
+ *   因此新版改为挂进 header 的容器 div 里，并基于 header 的位置定位。 */
+const DISPLAY_HOST_SELECTOR = 'header > .container, header > div.mx-auto, header > div';
+function getDisplayHost() {
+  return document.querySelector(DISPLAY_HOST_SELECTOR) ?? document.querySelector('header') ?? document.body;
+}
+/* 浮标定位：优先用旧版 #session-bar（导航栏右侧临界点）；没有时（新版）
+ * 用 header 右边缘减 8px，使浮标贴在 header 右侧。 */
+function getDisplayAnchorRight() {
+  const bar = document.getElementById('session-bar');
+  if (bar) return Math.max(0, window.innerWidth - bar.getBoundingClientRect().left - 8);
+  const header = document.querySelector('header');
+  if (header) {
+    const rect = header.getBoundingClientRect();
+    return Math.max(0, window.innerWidth - rect.right + 8);
+  }
+  return 8;
+}
 function getDisplay() {
   if (display?.isConnected) { positionDisplay(display); return display; }
   display = cE('span');
@@ -824,10 +882,18 @@ function getDisplay() {
 function positionDisplay(disp = display) {
   if (!disp?.isConnected) return;
   const bar = document.getElementById('session-bar');
-  if (!bar) { disp.style.top = '8px'; disp.style.right = '8px'; disp.style.left = 'auto'; return; }
-  const rect = bar.getBoundingClientRect();
-  disp.style.top = `${Math.max(0, rect.top)}px`;
-  disp.style.right = `${Math.max(0, window.innerWidth - rect.left - 8)}px`;
+  if (bar) {
+    const rect = bar.getBoundingClientRect();
+    disp.style.top = `${Math.max(0, rect.top)}px`;
+    disp.style.right = `${Math.max(0, window.innerWidth - rect.left - 8)}px`;
+    disp.style.left = 'auto';
+    return;
+  }
+  /* 新版：无 #session-bar，浮标挂在 header 容器内，按 header 高度垂直居中、贴右边缘。 */
+  const header = document.querySelector('header');
+  const hrect = header ? header.getBoundingClientRect() : null;
+  disp.style.top = hrect ? `${Math.max(0, hrect.top + (hrect.height - (disp.offsetHeight || 24)) / 2)}px` : '8px';
+  disp.style.right = `${getDisplayAnchorRight()}px`;
   disp.style.left = 'auto';
 }
 function bindDisplayPositioning(disp) {
@@ -1140,13 +1206,13 @@ function syncViewedBoundary() {
   return advanced;
 }
 
-/* 绿色「上次已查看」标识（lastData.id）指向的条目被站点删除时：
+/* 绿色「上次已查看」标识（lastViewed 指向的最新已看条）被站点删除时：
  * 最新列表页（首页 / page=1）上最大的条目 id 都小于它 → 该条必然已不存在，
  * 把标识移到当前最新一条，避免绿行凭空消失。返回是否移动。
  * 只在最新列表页判定：翻页页上 id 小于标识不代表条目被删。 */
 function syncDeletedLastMarker() {
-  if (!IS_ACGRIP_PAGE || last == null) return false;
-  const lastN = url2num(last);
+  if (!IS_ACGRIP_PAGE || lastViewed == null) return false;
+  const lastN = url2num(lastViewed);
   if (!Number.isFinite(lastN) || lastN <= 0) return false;
   let newest, newestN = -Infinity;
   for (const tr of getListRows()) {
@@ -1158,7 +1224,7 @@ function syncDeletedLastMarker() {
     if (n > newestN) { newestN = n; newest = href; }
   }
   if (newest === undefined || newestN >= lastN) return false;
-  last = newest;
+  lastViewed = newest;
   saveLastData();
   console.log(`[标识] 上次已查看条目已不存在（最新 id ${newestN} < ${lastN}），绿色标识移至最新一条`);
   return true;
@@ -1253,8 +1319,16 @@ function ensureExcludeButton(item, action) {
       onHandleItems(setDisplayHighlight);
       if (moved) showToast(`未查看边界后移 ${moved} 条`);
     });
-    action.appendChild(btn);
-    action.appendChild(gE('a', action));
+    /* 插入位置：新版 .post-actions 里带一个 .sr-only（读屏用状态区），
+     * 要求它留在末尾 —— 按钮插到它前面，并把 .sr-only 挪到最后；
+     * 旧版没有 .sr-only，直接追加到末尾。 */
+    const srOnly = action.querySelector(':scope > .sr-only');
+    if (srOnly) {
+      action.insertBefore(btn, srOnly);
+      if (srOnly !== action.lastElementChild) action.appendChild(srOnly);
+    } else {
+      action.appendChild(btn);
+    }
     return btn;
   }
 }
@@ -1347,7 +1421,11 @@ function setDisplayHighlight({ item, found, href, title, oldestUnviewedHref }) {
       /* 「未查看」的最旧一条优先标浅蓝：它是继续浏览的起点，不能被番组状态色盖掉 */
       case !!href && href === oldestUnviewedHref: return colors.oldestUnviewed;
       case !!found: return isDownloaded(found, href) ? colors.downloaded : colors.tracking;
-      case href === last: return colors.last;
+      /* 「上次已查看」= 未查看边界 lastViewed 指向的那条（最新一条已看）。
+       * 旧写法用 last（最近下载的条 id），自动推进后 last 与 lastViewed 不再同步：
+       * last 停在旧值（如 370824），而边界已推进到 370825，绿色就错标在第二条上。
+       * 因此绿色统一以 lastViewed 为准；last 只用于「最近下载」等其它用途。 */
+      case lastViewed != null && href === lastViewed: return colors.last;
       case isViewed(href): return colors.viewed;
     }
   }

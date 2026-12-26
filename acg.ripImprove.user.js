@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.4
+// @version      1.12.5
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -100,6 +100,7 @@ function spaUiRestoreNow() {
     /* 新版 Vue SPA 路由切换只替换 #app 内部 DOM（document.body 未变），新渲染的列表行
      * 没有着色 —— 整份列表都要重画一遍（颜色/✔✘ 按钮/未查看徽标）。 */
     try { onHandleItems(setDisplayHighlight); } catch (e) { console.error('[spaUiRestore] recolor', e); }
+    try { ensureListAutomation('spaUiRestore'); } catch (e) { console.error('[spaUiRestore] automation', e); }
     try { setTimeHover(); } catch {}
     /* 编辑面板：旧实例已随旧 body 一起被丢弃，整体重建（重建时会恢复选中行/焦点格） */
     const needReopen = spaUiPanelShouldReopen();     /* 必须在清引用之前判断 */
@@ -171,6 +172,7 @@ function spaUiRestoreTick(force) {
        * 列表行出现后这里补一次，创建浮标并启动倒计时循环。 */
       try { if (!display) autoReload().catch(e => console.error('[listWatch] autoReload', e)); } catch {}
       try { onHandleItems(setDisplayHighlight); } catch (e) { console.error('[listWatch]', e); }
+      try { ensureListAutomation('listWatch'); } catch (e) { console.error('[listWatch] automation', e); }
       try { setTimeHover(); } catch {}
       try { updateUnviewedCount(); } catch {}
     }, 80);
@@ -803,29 +805,53 @@ function ensureGlobalStyle() {
   _acgripGlobalStyleInjected = true;
 }
 
-function onHandle() {
-  loadInferredCache();
-  try { ensureGlobalStyle(); } catch (e) { console.error('[globalStyle]', e); }
-  try { autoReload().catch(e => console.error('autoReload error:', e)); } catch (e) { console.error(e); }
-  onHandleItems(setDisplayHighlight);
+/* ===== 列表就绪后的自动化（自动推进 / 自动下载 / 自动排除过期检查）=====
+ * 旧版 onHandle 依赖 document.documentElement 的 childList 变化触发，且假定执行时
+ * 列表已在 DOM 中。新版 Vue 页面只替换 #app 内部，脚本可能早于列表渲染执行，导致
+ * 自动推进、自动下载、自动排除一律不跑。统一收敛到本入口，由 onHandle、SPA 恢复
+ * 和列表 MutationObserver 共同调用；每个页面实例只跑一次，避免重复下载/重复推进。 */
+let _automationPageKey = null;
+function isAutoDownloadHome() {
+  return /^https?:\/\/(?:www\.)?acg\.rip\/(?:(?:page\/1\/?)|(?:\?[^#]*)?)?(?:#.*)?$/i
+    .test(window.location.href);
+}
+function ensureListAutomation(reason) {
+  if (!IS_ACGRIP_PAGE) return false;
+  if (!getListRows().length) return false;   /* 列表尚未渲染：等下一次 DOM 就绪通知 */
+  let bodyKey = document.body && document.body._acgripAutomationKey;
+  if (!bodyKey && document.body) bodyKey = document.body._acgripAutomationKey = 'acgrip_' + Math.random().toString(36).slice(2);
+  const key = `${location.href}|${bodyKey || 'nobody'}`;
+  if (_automationPageKey === key) return false;
+  _automationPageKey = key;
+
   /* 已下载 / 已排除的条目不该占着「未查看」，边界先推到位再刷一次颜色 */
   try { if (syncViewedBoundary() > 0) onHandleItems(setDisplayHighlight); } catch (e) { console.error('[未查看] 边界同步失败', e); }
   /* 页面长期开着时也要让 >180 天没命中的规则失效 */
   try { loadExcludes(); pruneExcludes(); } catch (e) { console.error('[排除] 过期检查失败', e); }
-  setTimeHover();
-  /* 页内跳转（Turbolinks，无 onload）检测：与链接着色同一触发时机 */
-  try { spaUiRestoreTick(); } catch (e) { console.error('[spaUiRestore] tick', e); }
-  if (/^https?:\/\/(bangumi\.tv|bgm\.tv)\/subject\/\d+/.test(window.location.href)) {
-    updateFromBangumiSubjectPage().catch(e => console.error('[SubjectPage] error:', e));
-    return;
-  }
-  if (window.location.href.replace('page/1', '').endsWith('.rip/')) {
+  if (isAutoDownloadHome()) {
     /* 绿色「上次已查看」标识的条目被删时移到最新一条（仅最新列表页可判定） */
     try { if (syncDeletedLastMarker()) onHandleItems(setDisplayHighlight); } catch (e) { console.error('[标识] 删除同步失败', e); }
     autoUpdateFromBangumi().catch(e => console.error(e));
     autoUpdateQuarter().catch(e => console.error(e));
     asyncDownloadTorrents();
     precomputeAirDatesGlobal();
+  }
+  try { updateUnviewedCount(); } catch {}
+  return true;
+}
+
+function onHandle() {
+  loadInferredCache();
+  try { ensureGlobalStyle(); } catch (e) { console.error('[globalStyle]', e); }
+  try { autoReload().catch(e => console.error('autoReload error:', e)); } catch (e) { console.error(e); }
+  onHandleItems(setDisplayHighlight);
+  ensureListAutomation('onHandle');
+  setTimeHover();
+  /* 页内跳转（Turbolinks，无 onload）检测：与链接着色同一触发时机 */
+  try { spaUiRestoreTick(); } catch (e) { console.error('[spaUiRestore] tick', e); }
+  if (/^https?:\/\/(bangumi\.tv|bgm\.tv)\/subject\/\d+/.test(window.location.href)) {
+    updateFromBangumiSubjectPage().catch(e => console.error('[SubjectPage] error:', e));
+    return;
   }
 }
 
@@ -1051,7 +1077,10 @@ function markLatestViewed() {
   }
   if (newest === undefined) return;
   if (lastViewed != null && url2num(newest) <= url2num(lastViewed)) return;
-  lastViewed = newest; saveLastData(); updateViewedButton(); onHandleItems(setDisplayHighlight);
+  lastViewed = newest; saveLastData(); updateViewedButton();
+  /* 标为已看后，紧邻的已下载/已排除条目也应自动推进边界 */
+  try { syncViewedBoundary(); } catch (e) { console.error('[未查看] 边界同步失败', e); }
+  onHandleItems(setDisplayHighlight);
 }
 function createViewedButton() {
   const btn = cE('button');

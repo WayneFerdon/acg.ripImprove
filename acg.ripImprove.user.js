@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.11.4
+// @version      1.12.0
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -847,8 +847,8 @@ function isViewed(href) {
 }
 function markLatestViewed() {
   let newest;
-  for (const item of gE('tr', 'all')) {
-    const a = gE('.title .title a', item);
+  for (const item of getListRows()) {
+    const a = getListTitleLink(item);
     if (!a) continue;
     const href = a.getAttribute('href');
     if (!href || Number.isNaN(url2num(href))) continue;
@@ -878,8 +878,8 @@ function updateUnviewedCount() {
   let n = 0;
   if (lastViewed != null) {
     const v = url2num(lastViewed);
-    for (const tr of gE('tr', 'all')) {
-      const a = gE('.title .title a', tr);
+    for (const tr of getListRows()) {
+      const a = getListTitleLink(tr);
       if (!a) continue;
       const href = a.getAttribute('href');
       const num = url2num(href);
@@ -1110,8 +1110,8 @@ function syncViewedBoundary() {
   if (!Number.isFinite(cur) || cur <= 0) return 0;
 
   const rows = [];
-  for (const tr of gE('tr', 'all')) {
-    const a = gE('.title .title a', tr);
+  for (const tr of getListRows()) {
+    const a = getListTitleLink(tr);
     if (!a) continue;
     const href = a.getAttribute('href');
     const n = url2num(href);
@@ -1149,8 +1149,8 @@ function syncDeletedLastMarker() {
   const lastN = url2num(last);
   if (!Number.isFinite(lastN) || lastN <= 0) return false;
   let newest, newestN = -Infinity;
-  for (const tr of gE('tr', 'all')) {
-    const a = gE('.title .title a', tr);
+  for (const tr of getListRows()) {
+    const a = getListTitleLink(tr);
     if (!a) continue;
     const href = a.getAttribute('href');
     const n = url2num(href);
@@ -1174,7 +1174,8 @@ function isInUnviewedRegion(href) {
 
 function decorateButtons(item, title, href, strongColor = false) {
   if (!item || item.ownerDocument !== document) return;
-  const action = item.querySelector('td.action') || item.querySelector('.action');
+  const action = getListAction(item);
+  if (!action) return;
   action.style.cssText += 'white-space:nowrap;';
   const viewBtn = ensureViewButton(item, action);
   const btn = ensureExcludeButton(item, action);
@@ -1182,7 +1183,7 @@ function decorateButtons(item, title, href, strongColor = false) {
 
 /* 每行「下载」按钮旁的 ✔ */
 function ensureViewButton(item, action) {
-  const id = url2num(gE('.title .title a', item)?.getAttribute('href'));
+  const id = url2num(getListTitleLink(item)?.getAttribute('href'));
   const btn = ensureItemButton(item, action, 'view', '✔', () => updateViewed(id));
   btn.style.color = (matchViewed(id) || url2num(lastViewed) >= id) ? '#999' : 'green';
 }
@@ -1190,7 +1191,7 @@ function ensureViewButton(item, action) {
 /* 每行「下载」按钮旁的 ✘：排除 / 取消排除 开关 */
 function ensureExcludeButton(item, action) {
   const btn = ensureItemButton(item, action, 'exclude', '✘', () => {
-    const a = item.querySelector('.title .title a');
+    const a = getListTitleLink(item);
     const title = a ? a.innerHTML.replace(/\s+/g, ' ') : '';
     if (!title) return;
     const active = matchExcludeRule(title, false);
@@ -1290,6 +1291,28 @@ function manageExcludeRules() {
 }
 try { GM_registerMenuCommand('排除规则：查看 / 删除', manageExcludeRules); } catch {}
 
+/* ===== 列表条目（兼容新旧两版 acg.rip 页面） =====
+ * 旧版：<tr> 行，标题链接在 .title .title a，操作区 td.action。
+ * 新版（2026-12 站点升级）：<article> 卡片，标题链接在 .post-title a（/t/N，排除 /team/N），
+ * 操作区 .post-actions（种子的 .torrent 链接与「复制磁链」按钮都在里面），时间仍在 <time datetime>，
+ * 但 datetime 由秒级时间戳改成了 ISO 8601 字符串。 */
+const LIST_ROW_SELECTOR = 'tr, article';
+const LIST_TITLE_SELECTOR = '.title .title a, .post-title a[href*="/t/"]';
+const LIST_ACTION_SELECTOR = 'td.action, .post-actions';
+function getListRows(doc) { return [...gE(LIST_ROW_SELECTOR, 'all', doc ?? document)]; }
+function getListTitleLink(item) { return item ? item.querySelector(LIST_TITLE_SELECTOR) : null; }
+function getListAction(item) { return item ? item.querySelector(LIST_ACTION_SELECTOR) : null; }
+/* 条目的「发布/首条消息」时间戳（毫秒）。datetime 既可能是秒级时间戳，也可能是 ISO 字符串 */
+function parseRowDatetime(timeEl) {
+  if (!timeEl) return 0;
+  const raw = String(timeEl.getAttribute('datetime') ?? '').trim();
+  if (!raw) return 0;
+  if (/^\d+$/.test(raw)) return Number(raw) * _1s;
+  const t = Date.parse(raw);
+  return Number.isFinite(t) ? t : 0;
+}
+function getRowDatetimeMs(item) { return parseRowDatetime(item ? item.querySelector('time') : null); }
+
 /* ===== 时间悬浮 ===== */
 function setTimeHover() {
   for (const timeObj of gE('time', 'all')) {
@@ -1300,8 +1323,10 @@ function setTimeHover() {
     if (gap >= 2) opt.month = undefined;
     if (gap >= 1) opt.year = undefined;
     if (gap === 0) { [opt.hour, opt.minute, opt.second] = [undefined, undefined, undefined]; opt.year = '2-digit'; }
+    const dt = parseRowDatetime(timeObj);
+    if (!dt) continue;
     timeObj.defaultHTML = timeObj.innerHTML;
-    timeObj.hoverHTML = `<span class="local" style="color:cyan">${new Date(timeObj.getAttribute('datetime') * _1s).toLocaleString('zh-CN', opt).replaceAll('/', '-')}</span>`;
+    timeObj.hoverHTML = `<span class="local" style="color:cyan">${new Date(dt).toLocaleString('zh-CN', opt).replaceAll('/', '-')}</span>`;
     timeObj.addEventListener('mouseenter', () => { timeObj.innerHTML = timeObj.hoverHTML; });
     timeObj.addEventListener('mouseleave', () => { timeObj.innerHTML = timeObj.defaultHTML; });
   }
@@ -1364,9 +1389,8 @@ function recordUnmatchedSeed(seed) {
 function collectUnmatchedSeedFromItem(item, title, href) {
   if (!item || !title || !href) return null;
   const id = (String(href).match(/\/t\/(\d+)/) || [])[1] || '';
-  const timeEl = item.querySelector('time[datetime]');
-  const dt = timeEl ? Number(timeEl.getAttribute('datetime')) * _1s : 0;
-  const dhhmm = dt && !isNaN(dt) ? (timeToDHHMM(dt) || 0) : 0;
+  const dt = getRowDatetimeMs(item);
+  const dhhmm = dt ? (timeToDHHMM(dt) || 0) : 0;
   return { id, href, title, datetime: dt || 0, dhhmm, ts: Date.now() };
 }
 function nameIsDistinct(s) {
@@ -1590,9 +1614,9 @@ document.addEventListener('click', function (e) {
   target._acgripHandled = true;
   e.preventDefault();
   window.open(target.href, '_blank', 'noopener');
-  const item = target.closest('tr');
+  const item = target.closest(LIST_ROW_SELECTOR);
   if (!item) return;
-  const titleLink = item.querySelector('.title .title a');
+  const titleLink = getListTitleLink(item);
   if (!titleLink) return;
   const href = titleLink.getAttribute('href');
   const title = titleLink.innerHTML.replace(/\s+/g, ' ');
@@ -1610,13 +1634,10 @@ document.addEventListener('click', function (e) {
     syncNextEpisode(key, title);
   }
   if (key && !trackingItems[key]) {
-    const timeEl = item.querySelector('time');
-    if (timeEl) {
-      const dt = Number(timeEl.getAttribute('datetime')) * _1s;
-      if (dt && !isNaN(dt)) {
-        const dhhmm = timeToDHHMM(dt);
-        if (dhhmm) { trackingItems[key] = dhhmm; saveBangumiData(); loadDatas(); }
-      }
+    const dt = getRowDatetimeMs(item);
+    if (dt) {
+      const dhhmm = timeToDHHMM(dt);
+      if (dhhmm) { trackingItems[key] = dhhmm; saveBangumiData(); loadDatas(); }
     }
   }
   if (!found) {
@@ -1665,13 +1686,10 @@ async function asyncDownloadTorrents() {
           syncNextEpisode(key, title);
         }
         if (key && !trackingItems[key]) {
-          const timeEl = item.querySelector('time');
-          if (timeEl) {
-            const dt = Number(timeEl.getAttribute('datetime')) * _1s;
-            if (dt && !isNaN(dt)) {
-              const dhhmm = timeToDHHMM(dt);
-              if (dhhmm) { trackingItems[key] = dhhmm; saveBangumiData(); }
-            }
+          const dt = getRowDatetimeMs(item);
+          if (dt) {
+            const dhhmm = timeToDHHMM(dt);
+            if (dhhmm) { trackingItems[key] = dhhmm; saveBangumiData(); }
           }
         }
         if (url2num(href) > url2num(latest)) {
@@ -1681,9 +1699,9 @@ async function asyncDownloadTorrents() {
       onHandleItems(setDisplayHighlight);
       await sleep(_1s);
     }
-    const trs = gE('tr', 'all');
+    const trs = getListRows();
     if (trs && trs.length >= 2) {
-      const newLast = gE('.title .title a', trs[1])?.getAttribute('href');
+      const newLast = getListTitleLink(trs[1])?.getAttribute('href');
       if (newLast && url2num(newLast) > url2num(last)) { last = newLast; saveLastData(); }
     }
     /* 刚下载/刚被排除的条目不算未查看：边界推到位后重刷颜色 */
@@ -1725,13 +1743,10 @@ async function downloadSince(sinceUrl, onlyRules = null) {
         syncNextEpisode(key, title);
       }
       if (key && !trackingItems[key]) {
-        const timeEl = item.querySelector('time');
-        if (timeEl) {
-          const dt = Number(timeEl.getAttribute('datetime')) * _1s;
-          if (dt && !isNaN(dt)) {
-            const dhhmm = timeToDHHMM(dt);
-            if (dhhmm) { trackingItems[key] = dhhmm; saveBangumiData(); }
-          }
+        const dt = getRowDatetimeMs(item);
+        if (dt) {
+          const dhhmm = timeToDHHMM(dt);
+          if (dhhmm) { trackingItems[key] = dhhmm; saveBangumiData(); }
         }
       }
     }, doc);
@@ -1822,8 +1837,8 @@ function ruleResourceWeekOffset(key, dh) {
 
 /* ===== 倒计时 ===== */
 async function autoReload() {
-  const index = gE('.post-index');
-  if (!index) return;
+  /* 列表容器：旧版 table.post-index；新版 article 卡片列表（存在 article 即视为列表页） */
+  if (!gE('.post-index') && !gE('article')) return;
   if (display) {
     if (!display.isConnected) getDisplayHost().appendChild(display);
     positionDisplay(display);
@@ -2422,12 +2437,11 @@ function buildInferredTimesFromCurrentPage() {
   const map = {};
   const pending = Object.keys(trackingItems).filter(k => !isDHHMM(trackingItems[k]) && !inferredTimesCache[k] && isRuleInferable(k));
   if (!pending.length) return map;
-  for (const item of [...gE('tr', 'all')].reverse()) {
-    const a = gE('.title .title a', item); if (!a) continue;
+  for (const item of getListRows().reverse()) {
+    const a = getListTitleLink(item); if (!a) continue;
     const title = a.innerHTML.replace(/\s+/g, ' ');
-    const timeEl = gE('time', item); if (!timeEl) continue;
-    const dt = Number(timeEl.getAttribute('datetime')) * _1s;
-    if (!dt || isNaN(dt)) continue;
+    const dt = getRowDatetimeMs(item);
+    if (!dt) continue;
     for (const key of pending) {
       if (matchTitleWithKey(title, key)) {
         const val = timeToDHHMM(dt);
@@ -2473,15 +2487,11 @@ async function buildInferredTimes() {
       doc = $doc(html);
     }
     let pageOldest = Infinity;
-    for (const item of [...gE('tr', 'all', doc)].reverse()) {
-      const a = gE('.title .title a', item); if (!a) continue;
+    for (const item of getListRows(doc).reverse()) {
+      const a = getListTitleLink(item); if (!a) continue;
       const title = a.innerHTML.replace(/\s+/g, ' ');
-      const timeEl = gE('time', item);
-      let dt = 0;
-      if (timeEl) {
-        const t = Number(timeEl.getAttribute('datetime')) * _1s;
-        if (t && !isNaN(t)) { dt = t; if (t < pageOldest) pageOldest = t; }
-      }
+      let dt = getRowDatetimeMs(item);
+      if (dt) { if (dt < pageOldest) pageOldest = dt; }
       for (const key of [...remaining]) {
         if (!matchTitleWithKey(title, key) || !dt) continue;
         const val = timeToDHHMM(dt);
@@ -3738,6 +3748,26 @@ function showEditDialog() {
       margin-right: auto !important;
       padding-left: 12px !important;
       padding-right: 12px !important;
+    }
+    /* 新版（2026-12）页面为 Vue 单页：主体是 #app > div > main，header 在 #app 内 */
+    body.acgrip-split > #app {
+      width: 50vw !important;
+      max-width: 50vw !important;
+      box-sizing: border-box;
+    }
+    body.acgrip-split > #app header.sticky {
+      width: 50vw !important;
+      max-width: 50vw !important;
+      box-sizing: border-box;
+    }
+    body.acgrip-split > #app main {
+      width: 50vw !important;
+      max-width: 50vw !important;
+      margin-left: 0 !important;
+      margin-right: auto !important;
+      padding-left: 12px !important;
+      padding-right: 12px !important;
+      box-sizing: border-box;
     }
     #unifiedTableHost::-webkit-scrollbar { display: none; width: 0; height: 0; }
     /* 展开态 td 提升合成层与 z-index，避免下一行 sticky td 遮挡浮层 */
@@ -7816,11 +7846,11 @@ function selfAdaptiveTextarea() {
 function pad(num, pad = '0', total = 2) { return num.toString().padStart(total, pad); }
 function onHandleItems(method, doc) {
   loadDatas();
-  const list = [...gE('tr', 'all', doc ?? document)];
+  const list = getListRows(doc);
   list.reverse();
   const rows = [];
   for (const item of list) {
-    const a = gE('.title .title a', item); if (!a) continue;
+    const a = getListTitleLink(item); if (!a) continue;
     const [href, title] = [a.getAttribute('href'), a.innerHTML.replace(/\s+/g, ' ')];
     const { found, key } = matchTitle(title);
     rows.push({ item, a, found, key, title, href });

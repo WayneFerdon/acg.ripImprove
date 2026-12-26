@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.1
+// @version      1.12.2
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -90,11 +90,8 @@ function spaUiRestoreNow() {
   if (!IS_ACGRIP_PAGE) return;
   if (!document.body) { spaUiScheduleRestore(200); return; }
   try {
-    /* 时间浮标：挂在 header > .container 上，body 被替换后会失联 */
-    if (display && !display.isConnected) {
-      const host = getDisplayHost();
-      if (host) host.appendChild(display);
-    }
+    /* 时间浮标：挂在 header 上（新版内联到控制台左侧），body 被替换后会失联 */
+    if (display && !display.isConnected) mountDisplay(display);
     if (display) positionDisplay(display);
     /* 编辑面板：旧实例已随旧 body 一起被丢弃，整体重建（重建时会恢复选中行/焦点格） */
     const needReopen = spaUiPanelShouldReopen();     /* 必须在清引用之前判断 */
@@ -692,10 +689,11 @@ function ensureGlobalStyle() {
   const st = cE('style');
   st.id = 'acgrip-global-style';
   st.textContent = `
-    /* 新版 article 卡片：操作列加宽到能容纳 5 个元素（复制磁链/✔/种子/✘/磁链）
+    /* 新版 article 卡片：操作列需容纳 5 个 32px 按钮（复制磁链/✔/种子/✘/磁链），
+     * 最后一列改为 max-content 自适应宽，标题列 minmax(0,1fr) 相应收窄。
      * 用 :has(.post-actions) 而不写 Vue scoped 的 data-v-xxxx（hash 随构建变化）。 */
     article:has(.post-actions) {
-      grid-template-columns: 8rem minmax(0, 1fr) 5.5rem auto !important;
+      grid-template-columns: 8rem minmax(0, 1fr) 5.5rem max-content !important;
     }
     article .post-actions,
     article .post-actions.md\\:w-24 {
@@ -703,14 +701,24 @@ function ensureGlobalStyle() {
       min-width: 0 !important;
       gap: 2px !important;
     }
-    /* 原生「复制磁链/种子/磁链」按钮保持站点原尺寸（md:size-8），不压扁；
-     * 注入的 ✔/✘ 保持自适应文字宽度。 */
+    /* 原生「复制磁链/种子/磁链」按钮：移动端 size-11(44px)，md 以上 size-8(32px)。
+     * 注入的 ✔/✘ 跟随同尺寸，居中显示，去掉原内联 padding 造成的偏移。 */
     article .post-actions > button.acgrip-view-btn,
     article .post-actions > button.acgrip-exclude-btn {
       flex: 0 0 auto;
-      width: auto !important;
-      height: auto !important;
-      padding: 0 2px !important;
+      width: 44px !important;
+      height: 44px !important;
+      padding: 0 !important;
+      display: grid !important;
+      place-items: center !important;
+      line-height: 1 !important;
+    }
+    @media (min-width: 768px) {
+      article .post-actions > button.acgrip-view-btn,
+      article .post-actions > button.acgrip-exclude-btn {
+        width: 32px !important;
+        height: 32px !important;
+      }
     }
     article .post-actions > .sr-only { order: 99; }
   `;
@@ -823,31 +831,42 @@ function performDailyTableRefresh() {
 })();
 
 /* ===== 悬浮显示 =====
- * 旧版（Bootstrap）：header.navbar > .container，导航栏右侧有 #session-bar。
- * 新版（Vue，2026-12）：header.sticky > div.mx-auto，没有 .container 也没有 #session-bar。
- *   浮标若挂在 body 上、只是 position:fixed，会被 #app 内部 sticky header（z-30）遮挡；
- *   因此新版改为挂进 header 的容器 div 里，并基于 header 的位置定位。 */
+ * 旧版（Bootstrap）：header.navbar > .container，导航栏右侧有 #session-bar；
+ *   浮标是 position:fixed 单独悬浮，按 #session-bar 的位置贴右。
+ * 新版（Vue，2026-12）：header.sticky > div.mx-auto，无 .container 也无 #session-bar。
+ *   改为「内联」：把浮标直接插进 header 容器、放在「控制台」链接（a[href="/ncp/"]）左侧，
+ *   随 sticky 顶部栏一起固定；不再用 position:fixed 单独悬浮。
+ *   旧版没有 /ncp/ 链接，可用它来区分两套布局。 */
 const DISPLAY_HOST_SELECTOR = 'header > .container, header > div.mx-auto, header > div';
 function getDisplayHost() {
   return document.querySelector(DISPLAY_HOST_SELECTOR) ?? document.querySelector('header') ?? document.body;
 }
-/* 浮标定位：优先用旧版 #session-bar（导航栏右侧临界点）；没有时（新版）
- * 用 header 右边缘减 8px，使浮标贴在 header 右侧。 */
-function getDisplayAnchorRight() {
-  const bar = document.getElementById('session-bar');
-  if (bar) return Math.max(0, window.innerWidth - bar.getBoundingClientRect().left - 8);
-  const header = document.querySelector('header');
-  if (header) {
-    const rect = header.getBoundingClientRect();
-    return Math.max(0, window.innerWidth - rect.right + 8);
+function getNcpLink() { return document.querySelector('header a[href="/ncp/"]'); }
+function isInlineDisplay() { return !document.getElementById('session-bar') && !!getNcpLink(); }
+/* 把浮标挂到正确位置：新版内联到「控制台」链接前，旧版追加进 header 容器。 */
+function mountDisplay(disp) {
+  if (!disp) return;
+  if (isInlineDisplay()) {
+    const ncp = getNcpLink();
+    if (ncp && ncp.parentNode) { ncp.parentNode.insertBefore(disp, ncp); return; }
+    const host = getDisplayHost();
+    if (host) host.appendChild(disp);
+    return;
   }
-  return 8;
+  const host = getDisplayHost();
+  if (host) host.appendChild(disp);
 }
 function getDisplay() {
   if (display?.isConnected) { positionDisplay(display); return display; }
   display = cE('span');
   display.id = 'acgrip-display';
-  display.style.cssText = 'z-index: 2000;position:fixed;z-index:9998;display:inline-flex;flex-direction:row;align-items:center;gap:6px;background:rgba(0,0,0,0.6);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-family:monospace;line-height:1.4;cursor:pointer;white-space:pre';
+  const inline = isInlineDisplay();
+  display.style.cssText = (inline
+    /* 新版内联进 header：随 sticky 顶部栏一起固定，不单独悬浮 */
+    ? 'position:static;flex:0 0 auto;display:inline-flex;flex-direction:row;align-items:center;gap:6px;background:rgba(0,0,0,0.6);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-family:monospace;line-height:1.4;cursor:pointer;white-space:pre;max-width:100%;'
+    /* 旧版：单独悬浮在 header 右侧 */
+    : 'z-index: 2000;position:fixed;z-index:9998;display:inline-flex;flex-direction:row;align-items:center;gap:6px;background:rgba(0,0,0,0.6);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-family:monospace;line-height:1.4;cursor:pointer;white-space:pre')
+    + (inline ? 'min-width:0;' : '');
   display.title = '点击编辑GM存储数据（Ctrl+点击清空推断缓存）';
   display.addEventListener('click', showEditDialog);
   display.addEventListener('click', (e) => {
@@ -870,30 +889,34 @@ function getDisplay() {
   display.appendChild(unviewedCount);
   const timeText = cE('div');
   timeText.id = 'acgrip-time-text';
-  timeText.style.cssText = 'white-space:pre; text-align:left; display:flex; flex-direction:column; align-items:stretch; min-width:320px;';
+  /* 内联进 header 时用较小的最小宽（header 宽 1152 内要放 logo+导航+控制台），
+   * 旧版单独悬浮维持 320px 更易读。 */
+  timeText.style.cssText = 'white-space:pre; text-align:left; display:flex; flex-direction:column; align-items:stretch; '
+    + (inline ? 'min-width:0; max-width:min(60vw, 560px); overflow:hidden;' : 'min-width:320px;');
   display.appendChild(timeText);
   display.timeText = timeText;
-  getDisplayHost().appendChild(display);
-  bindDisplayPositioning(display);
-  positionDisplay(display);
+  if (inline) {
+    /* 新版内联：插到 header 里的「控制台」链接前，随顶部栏一起固定。
+     * 不再单独悬浮，因此不需要 positionDisplay 计算（resize/scroll 走空操作）。 */
+    mountDisplay(display);
+    bindDisplayPositioning(display);
+  } else {
+    mountDisplay(display);
+    bindDisplayPositioning(display);
+    positionDisplay(display);
+  }
   updateViewedButton(btn);
   return display;
 }
 function positionDisplay(disp = display) {
   if (!disp?.isConnected) return;
+  /* 新版内联进 header：定位由 flex 布局决定，不做固定定位计算。 */
+  if (isInlineDisplay()) return;
   const bar = document.getElementById('session-bar');
-  if (bar) {
-    const rect = bar.getBoundingClientRect();
-    disp.style.top = `${Math.max(0, rect.top)}px`;
-    disp.style.right = `${Math.max(0, window.innerWidth - rect.left - 8)}px`;
-    disp.style.left = 'auto';
-    return;
-  }
-  /* 新版：无 #session-bar，浮标挂在 header 容器内，按 header 高度垂直居中、贴右边缘。 */
-  const header = document.querySelector('header');
-  const hrect = header ? header.getBoundingClientRect() : null;
-  disp.style.top = hrect ? `${Math.max(0, hrect.top + (hrect.height - (disp.offsetHeight || 24)) / 2)}px` : '8px';
-  disp.style.right = `${getDisplayAnchorRight()}px`;
+  if (!bar) return;
+  const rect = bar.getBoundingClientRect();
+  disp.style.top = `${Math.max(0, rect.top)}px`;
+  disp.style.right = `${Math.max(0, window.innerWidth - rect.left - 8)}px`;
   disp.style.left = 'auto';
 }
 function bindDisplayPositioning(disp) {
@@ -1918,7 +1941,7 @@ async function autoReload() {
   /* 列表容器：旧版 table.post-index；新版 article 卡片列表（存在 article 即视为列表页） */
   if (!gE('.post-index') && !gE('article')) return;
   if (display) {
-    if (!display.isConnected) getDisplayHost().appendChild(display);
+    if (!display.isConnected) mountDisplay(display);
     positionDisplay(display);
     return;
   }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.3
+// @version      1.12.4
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -93,6 +93,9 @@ function spaUiRestoreNow() {
     /* 时间浮标：挂在 header 上（新版内联到控制台左侧）。新版 Vue 路由切换会 patch 掉
      * 插进 header 的浮标节点 → 这里检测失联/位置错误并重挂（ensureDisplayMounted）。 */
     try { ensureDisplayMounted(); } catch (e) { console.error('[spaUiRestore] display', e); }
+    /* 初始加载时脚本可能先于 Vue 渲染执行（当时没有 article，autoReload 提前返回），
+     * 这里补一次：display 尚未创建时重新尝试（autoReload 内部会再判断列表是否存在）。 */
+    if (!display) { try { autoReload().catch(e => console.error('[spaUiRestore] autoReload', e)); } catch {} }
     if (display) positionDisplay(display);
     /* 新版 Vue SPA 路由切换只替换 #app 内部 DOM（document.body 未变），新渲染的列表行
      * 没有着色 —— 整份列表都要重画一遍（颜色/✔✘ 按钮/未查看徽标）。 */
@@ -164,6 +167,9 @@ function spaUiRestoreTick(force) {
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
       try { ensureDisplayMounted(); } catch {}
+      /* 初始加载竞态：脚本执行时 Vue 尚未渲染出列表 → autoReload 提前返回、display 没创建。
+       * 列表行出现后这里补一次，创建浮标并启动倒计时循环。 */
+      try { if (!display) autoReload().catch(e => console.error('[listWatch] autoReload', e)); } catch {}
       try { onHandleItems(setDisplayHighlight); } catch (e) { console.error('[listWatch]', e); }
       try { setTimeHover(); } catch {}
       try { updateUnviewedCount(); } catch {}
@@ -765,6 +771,8 @@ function ensureGlobalStyle() {
       display: grid !important;
       place-items: center !important;
       line-height: 1 !important;
+      border-radius: 8px !important;
+      transition: background-color .15s, color .15s !important;
     }
     @media (min-width: 768px) {
       article .post-actions > button.acgrip-view-btn,
@@ -773,7 +781,23 @@ function ensureGlobalStyle() {
         height: 32px !important;
       }
     }
+    /* ✔/✘ 与原生按钮一致的 hover / active 反馈：hover:bg-inset hover:text-link active:bg-action-hover */
+    article .post-actions > button.acgrip-view-btn:hover,
+    article .post-actions > button.acgrip-exclude-btn:hover {
+      background-color: var(--color-inset, #f5f5f5) !important;
+      color: var(--color-link, #337ab7) !important;
+    }
+    article .post-actions > button.acgrip-view-btn:active,
+    article .post-actions > button.acgrip-exclude-btn:active {
+      background-color: var(--color-action-hover, #e5f1fb) !important;
+    }
     article .post-actions > .sr-only { order: 99; }
+    /* 顶部浮标里的「标记已查看」：与编辑面板 #gmEditOverlay button 同款样式 */
+    #acgrip-view-button {
+      background:#2d2d2d; color:#d4d4d4; border:1px solid #444; border-radius:4px;
+      cursor:pointer; padding:2px 10px; font-size:12pt; line-height:1.3;
+    }
+    #acgrip-view-button:hover { background:#3a3a3a; }
   `;
   host.appendChild(st);
   _acgripGlobalStyleInjected = true;
@@ -1390,7 +1414,14 @@ function ensureExcludeButton(item, action) {
    * 不能被排除的灰色样式盖掉；是否已排除看 ✘ 的颜色。 */
   const mark = !!hit && isInUnviewedRegion(href) && !strongColor;
   item.classList.toggle('acgrip-excluded', mark);
-  if (mark) item.style.opacity = '0.55'; else item.style.removeProperty('opacity');
+  /* 排除变淡只作用于行内容（标题/发布者/时间等），动作区（.post-actions / td.action）
+   * 保持原生明亮 —— 以前整行设 opacity:0.55 会把操作区按钮一并变淡。 */
+  item.style.removeProperty('opacity');
+  for (const child of item.children) {
+    if (child === action) { child.style.removeProperty('opacity'); continue; }
+    if (mark) child.style.opacity = '0.55';
+    else child.style.removeProperty('opacity');
+  }
   if (!btn) return;
   /* ✘ 的颜色表示「可点」而不是「已排除」：
    *   还没排除 → 红色（可以点它排除）；已在排除列表 → 灰色（再点是取消）。
@@ -1520,6 +1551,12 @@ function setDisplayHighlight({ item, found, href, title, oldestUnviewedHref }) {
   /* 红/紫代表「需要下载 / 已下载待下」，优先级高于排除的灰色样式 */
   const strongColor = color === colors.tracking || color === colors.downloaded;
   for (const el of [item, ...gE('a', 'all', item)]) {
+    /* 动作区（.post-actions 里的种子/磁链/复制等原生控件）不参与行着色：
+     * 保持站点原生颜色，不随行状态变灰；清掉之前可能残留的内联 color。 */
+    if (el !== item && el.closest && el.closest('.post-actions')) {
+      el.style.removeProperty('color');
+      continue;
+    }
     if (color) el.style.color = color;
     else el.style.removeProperty('color');
   }

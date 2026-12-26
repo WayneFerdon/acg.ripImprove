@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.5
+// @version      1.12.6
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -793,6 +793,14 @@ function ensureGlobalStyle() {
     article .post-actions > button.acgrip-exclude-btn:active {
       background-color: var(--color-action-hover, #e5f1fb) !important;
     }
+    /* 已排除行用站点主题自己的 muted 色（浅色 #777 / 深色 #a0afc0），
+     * 而不是旧版暗色主题下的白字；叠加原有 0.55 变淡，操作区不受影响。 */
+    article.acgrip-excluded > :not(.post-actions),
+    article.acgrip-excluded > :not(.post-actions) a,
+    tr.acgrip-excluded > td:not(.action),
+    tr.acgrip-excluded > td:not(.action) a {
+      color: var(--color-muted, #777) !important;
+    }
     article .post-actions > .sr-only { order: 99; }
     /* 顶部浮标里的「标记已查看」：与编辑面板 #gmEditOverlay button 同款样式 */
     #acgrip-view-button {
@@ -1388,14 +1396,6 @@ function syncDeletedLastMarker() {
   return true;
 }
 
-/* 该条是否还在「未查看」区间（早于/等于最旧未查看的条目一律按已查看处理） */
-function isInUnviewedRegion(href) {
-  if (lastViewed == null) return false;
-  const v = url2num(lastViewed), n = url2num(href);
-  if (!Number.isFinite(v) || !Number.isFinite(n)) return false;
-  return n > v;
-}
-
 function decorateButtons(item, title, href, strongColor = false) {
   if (!item || item.ownerDocument !== document) return;
   const action = getListAction(item);
@@ -1437,11 +1437,10 @@ function ensureExcludeButton(item, action) {
   });
 
   const hit = title ? matchExcludeRule(title, false) : null;
-  /* 文字配色：只有「未查看区间内」的排除才用排除样式；
-   * 早于最旧未查看的条目已经翻篇，按正常的已查看/已下载配色显示。
-   * 红/紫（需要下载 / 已下载待下）优先于排除 —— 这两种颜色代表「要动手」，
-   * 不能被排除的灰色样式盖掉；是否已排除看 ✘ 的颜色。 */
-  const mark = !!hit && isInUnviewedRegion(href) && !strongColor;
+  /* 命中生效排除规则的条目一律用排除样式（主题 muted 色 + 变淡），不因未查看边界
+   * 越过它而变回默认白字；红/紫（需要下载 / 已下载待下）优先于排除 —— 这两种颜色
+   * 代表「要动手」，不能被排除样式盖掉；是否已排除看 ✘ 的颜色。 */
+  const mark = !!hit && !strongColor;
   item.classList.toggle('acgrip-excluded', mark);
   /* 排除变淡只作用于行内容（标题/发布者/时间等），动作区（.post-actions / td.action）
    * 保持原生明亮 —— 以前整行设 opacity:0.55 会把操作区按钮一并变淡。 */
@@ -1461,9 +1460,7 @@ function ensureExcludeButton(item, action) {
     ? '把这条加入排除列表（数字自动换成 \\d+）：该条不再算「未查看」，但不影响 torrent 下载'
     : (mark
        ? `已排除：${hit.re}\n点击改为「未排除」（显示与判定立即生效，24 小时后删除该规则）`
-       : strongColor
-       ? `已在排除列表，但该条需要下载，保留红/紫配色（只看 ✘ 判断是否排除）\n${hit.re}\n点击可取消排除`
-       : `已在排除列表（该条早于最旧未查看，文字按已查看样式显示）\n${hit.re}\n点击可取消排除`);
+       : `已在排除列表，但该条需要下载，保留红/紫配色（只看 ✘ 判断是否排除）\n${hit.re}\n点击可取消排除`);
 }
 
   function ensureItemButton(item, action, type, context, onclick) {
@@ -1912,8 +1909,12 @@ async function asyncDownloadTorrents() {
     let latest = last;
     while (!done && !html?.includes(last) && ++page <= 10) {
       html = page === 1 ? document.documentElement.outerHTML : await $ajax.fetch(`/page/${page}`);
+      const firstPage = page === 1;
       onHandleItems(({ item, found, key, title, href }) => {
-        if (done = (url2num(href) <= url2num(last))) return;
+        /* 首页永远全量检查：last 可能已被旧版逻辑推到第二新条目（如 370842），
+         * 若按 `href <= last` 跳过，370840 这类尚未下载的条目就再也不会自动下载。
+         * 翻页页仍按 last 水位停止，避免每次加载扫完所有历史页。 */
+        if (!firstPage && (done = (url2num(href) <= url2num(last)))) return;
         if (!found || isDownloaded(found, href)) return;
 
         const bd = getValue('bangumiData') ?? { rows: [] };
@@ -1951,11 +1952,10 @@ async function asyncDownloadTorrents() {
       onHandleItems(setDisplayHighlight);
       await sleep(_1s);
     }
-    const trs = getListRows();
-    if (trs && trs.length >= 2) {
-      const newLast = getListTitleLink(trs[1])?.getAttribute('href');
-      if (newLast && url2num(newLast) > url2num(last)) { last = newLast; saveLastData(); }
-    }
+    /* last 是「最近下载的条 id」，只能随真实下载推进。
+     * 旧写法无条件把它设成页面第二新条目（trs[1]）：一旦 370840 这类条目还没下载，
+     * 下次加载 `href <= last` 就会直接跳过它，自动下载永久失效。 */
+    if (latest && url2num(latest) > url2num(last)) { last = latest; saveLastData(); }
     /* 刚下载/刚被排除的条目不算未查看：边界推到位后重刷颜色 */
     try { if (syncViewedBoundary() > 0) onHandleItems(setDisplayHighlight); } catch (e) { console.error('[未查看] 边界同步失败', e); }
   } finally { downloadInProgress = false; }
@@ -2337,12 +2337,14 @@ function expandResourceUrl(url, row) {
   const ep = String(Number(row?.下集) || 1);
   return decoded.replace(/@@|@/g, (m) => m === '@@' ? pad2Episode(ep) : ep);
 }
-/* 规则是链接时，资源列填的是"相对播出时间的 delta"，格式 DHHMM（D=天、HH=时、MM=分，必须 5 位）。
+/* 规则是链接时，资源列填的是"相对播出时间的 delta"，格式 DHHMM（D=天、HH=时、MM=分）。
  * 例：00030 = +30 分钟；10200 = +1 天 2 小时；00000 = 与播出同时。
- * 只有 5 位纯数字才认；解析失败返回 null（此时退回"直接用播出时间"）。 */
+ * 不足 5 位先左侧补 0 到 5 位再解析：500 与 00500 等价，都是 +5 小时；
+ * 解析失败返回 null（此时退回"直接用播出时间"）。 */
 function parseDeltaDHHMM(raw) {
-  const t = String(raw ?? '').trim();
-  if (!/^\d{5}$/.test(t)) return null;
+  const s = String(raw ?? '').trim();
+  if (!/^\d{1,5}$/.test(s)) return null;
+  const t = s.padStart(5, '0');
   const d = Number(t[0]);
   const hh = Number(t.slice(1, 3));
   const mm = Number(t.slice(3, 5));

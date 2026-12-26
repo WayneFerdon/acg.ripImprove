@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.6
+// @version      1.12.7
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -1438,8 +1438,8 @@ function ensureExcludeButton(item, action) {
 
   const hit = title ? matchExcludeRule(title, false) : null;
   /* 命中生效排除规则的条目一律用排除样式（主题 muted 色 + 变淡），不因未查看边界
-   * 越过它而变回默认白字；红/紫（需要下载 / 已下载待下）优先于排除 —— 这两种颜色
-   * 代表「要动手」，不能被排除样式盖掉；是否已排除看 ✘ 的颜色。 */
+   * 越过它而变回默认白字；但状态色（红/紫/浅蓝/浅绿，含「最新一条已看」）优先级更高，
+   * 不能被排除样式盖掉；是否已排除看 ✘ 的颜色。 */
   const mark = !!hit && !strongColor;
   item.classList.toggle('acgrip-excluded', mark);
   /* 排除变淡只作用于行内容（标题/发布者/时间等），动作区（.post-actions / td.action）
@@ -1460,7 +1460,7 @@ function ensureExcludeButton(item, action) {
     ? '把这条加入排除列表（数字自动换成 \\d+）：该条不再算「未查看」，但不影响 torrent 下载'
     : (mark
        ? `已排除：${hit.re}\n点击改为「未排除」（显示与判定立即生效，24 小时后删除该规则）`
-       : `已在排除列表，但该条需要下载，保留红/紫配色（只看 ✘ 判断是否排除）\n${hit.re}\n点击可取消排除`);
+       : `已在排除列表，但该条有更高优先级的状态配色（只看 ✘ 判断是否排除）\n${hit.re}\n点击可取消排除`);
 }
 
   function ensureItemButton(item, action, type, context, onclick) {
@@ -1574,8 +1574,10 @@ function setTimeHover() {
 /* ===== 页面高亮 ===== */
 function setDisplayHighlight({ item, found, href, title, oldestUnviewedHref }) {
   const color = getColor();
-  /* 红/紫代表「需要下载 / 已下载待下」，优先级高于排除的灰色样式 */
-  const strongColor = color === colors.tracking || color === colors.downloaded;
+  /* 状态色优先于排除样式：红/紫（需要下载 / 已下载待下）、浅蓝（最旧未查看）、
+   * 浅绿（最新一条已看 lastViewed）都不能被排除的 muted 灰 / 变淡盖掉。 */
+  const strongColor = color === colors.tracking || color === colors.downloaded
+    || color === colors.last || color === colors.oldestUnviewed;
   for (const el of [item, ...gE('a', 'all', item)]) {
     /* 动作区（.post-actions 里的种子/磁链/复制等原生控件）不参与行着色：
      * 保持站点原生颜色，不随行状态变灰；清掉之前可能残留的内联 color。 */

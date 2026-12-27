@@ -3605,6 +3605,8 @@ function showEditDialog() {
       z-index: 3;
       will-change: transform;
       transform: translateZ(0);
+      display: block;
+      border: 0;
     }
     #gmEditOverlay .divider-row td { padding: 0; position: relative; z-index: 1; }
     #gmEditOverlay .divider-row .divider-inner {

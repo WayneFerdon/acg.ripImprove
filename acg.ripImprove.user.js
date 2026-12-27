@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.8
+// @version      1.12.9
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -2929,7 +2929,9 @@ function computeAirTimeText(row, parsed, delayGetter) {
   const hasTime = houRaw !== '' && !isNaN(Number(houRaw)) && Number(houRaw) > 0;
   const adjusted = hasTime ? new Date(airDate.getTime() - 4 * _1h) : airDate;
   const base = `${pad(adjusted.getMonth() + 1)}/${pad(adjusted.getDate())} ${WEEKDAY_LABEL[adjusted.getDay()]}`;
-  if (!hasTime) return base;
+  /* 缺少放送时刻时，用等宽空格补齐 " hh:mm"（6 字符），使播出列与有完整时间的行对齐；
+   * 单元格需 white-space:pre，否则 HTML 会折叠连续空格（见 .u-air 样式）。 */
+  if (!hasTime) return `${base}      `;
   const hh = airDate.getHours(), mm = airDate.getMinutes();
   const displayH = hh < 4 ? hh + 24 : hh;
   return `${base} ${pad(displayH)}:${pad(mm)}`;
@@ -3636,6 +3638,8 @@ function showEditDialog() {
     }
     #gmEditOverlay .u-cell input:focus { background:#2f2f2f; }
     #gmEditOverlay .u-cell.c-total, #gmEditOverlay .u-cell.c-air { text-align:center; font-weight:bold; }
+    /* 播出列用空格补齐缺失的 hh:mm：必须保留连续空格，否则 HTML 会折叠为单个空格 */
+    #gmEditOverlay .u-cell.c-air { white-space: pre; }
     #gmEditOverlay .u-cell.c-downloaded { color: #9ac; }
     #gmEditOverlay .u-cell input.u-extd.extd-formula {
       font-weight: bold;
@@ -3866,6 +3870,11 @@ function showEditDialog() {
     #gmEditOverlay tr.row-selected.sel-top .u-cell:not(:first-child):not(:last-child) { box-shadow: inset 0 2px 0 0 #4a9eff; }
     #gmEditOverlay tr.row-selected.sel-bottom .u-cell:not(:first-child):not(:last-child) { box-shadow: inset 0 -2px 0 0 #4a9eff; }
     #gmEditOverlay tr.row-selected.sel-top.sel-bottom .u-cell:not(:first-child):not(:last-child) { box-shadow: inset 0 2px 0 0 #4a9eff, inset 0 -2px 0 0 #4a9eff; }
+    /* 时间分隔行（colSpan 整行、无 .u-cell）的选中轮廓 */
+    #gmEditOverlay tr.divider-row.row-selected > td { box-shadow: inset 2px 0 0 0 #4a9eff, inset -2px 0 0 0 #4a9eff; }
+    #gmEditOverlay tr.divider-row.row-selected.sel-top > td { box-shadow: inset 2px 0 0 0 #4a9eff, inset -2px 0 0 0 #4a9eff, inset 0 2px 0 0 #4a9eff; }
+    #gmEditOverlay tr.divider-row.row-selected.sel-bottom > td { box-shadow: inset 2px 0 0 0 #4a9eff, inset -2px 0 0 0 #4a9eff, inset 0 -2px 0 0 #4a9eff; }
+    #gmEditOverlay tr.divider-row.row-selected.sel-top.sel-bottom > td { box-shadow: inset 2px 0 0 0 #4a9eff, inset -2px 0 0 0 #4a9eff, inset 0 2px 0 0 #4a9eff, inset 0 -2px 0 0 #4a9eff; }
     #gmEditOverlay .u-cell.c-disp:focus,
     #gmEditOverlay .u-cell.c-total:focus,
     #gmEditOverlay .u-cell.c-air:focus {
@@ -5041,14 +5050,22 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     if (!last || !last._row || !isEmptyRow(last)) buildRow({});
   }
 
-  /* ===== 选中与轮廓 ===== */
+  /* ===== 选中与轮廓 =====
+   * 可选中的行包括普通数据行（含末尾空行）与时间分隔行（.divider-row）。
+   * 数据行操作（打开资源/删除等）仍用 getSelectedRows() 只取 tr._row，
+   * 选中/持久化 UI 用 getSelectableTrs()/getSelectedTrs()。 */
+  function isSelectableTr(tr) {
+    return !!(tr && (tr._row || tr.classList.contains('divider-row')));
+  }
+  function getSelectableTrs() { return [...tbody.children].filter(isSelectableTr); }
+  function getSelectedTrs() { return getSelectableTrs().filter(tr => tr.classList.contains('row-selected')); }
   function clearRowSelection() {
-    for (const tr of tbody.children) if (tr._row) tr.classList.remove('row-selected');
+    for (const tr of tbody.children) tr.classList.remove('row-selected');
     updateSelectionBorders();
   }
   function getSelectedRows() { return [...tbody.children].filter(tr => tr._row && tr.classList.contains('row-selected')); }
   function updateSelectionBorders() {
-    const mainRows = getMainTrs();
+    const mainRows = getSelectableTrs();
     for (let i = 0; i < mainRows.length; i++) {
       const tr = mainRows[i];
       if (!tr.classList.contains('row-selected')) { tr.classList.remove('sel-top', 'sel-bottom'); continue; }
@@ -5075,7 +5092,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
 
 
   function selectSingle(tr) {
-    for (const t of tbody.children) if (t._row) t.classList.remove('row-selected');
+    for (const t of tbody.children) t.classList.remove('row-selected');
     tr.classList.add('row-selected');
     updateSelectionBorders();
   }
@@ -5086,7 +5103,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
   }
 
   function setRangeSelection(baseTr, curTr) {
-    const trs = getMainTrs();
+    const trs = getSelectableTrs();
     const a = trs.indexOf(baseTr);
     const b = trs.indexOf(curTr);
     if (a < 0 || b < 0) return;
@@ -5100,7 +5117,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
   function extendRowSelection(cell, delta) {
     const tr = cell && cell.tr;
     if (!tr) return;
-    const trs = getMainTrs();
+    const trs = getSelectableTrs();
     const curIdx = trs.indexOf(tr);
     if (curIdx < 0) return;
     const base = (selAnchorTr && selAnchorTr.isConnected) ? selAnchorTr : tr;
@@ -5116,7 +5133,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
   }
   function selectRange(from, to) {
     clearRowSelection();
-    const list = [...tbody.children].filter(tr => tr._row);
+    const list = getSelectableTrs();
     const i1 = list.indexOf(from), i2 = list.indexOf(to);
     if (i1 < 0 || i2 < 0) return;
     const [a, b] = i1 <= i2 ? [i1, i2] : [i2, i1];
@@ -5145,19 +5162,31 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     for (const tr of trs) for (const c of getRowCells(tr)) out.push(c);
     return out;
   }
+  /* 可选中行的稳定标识：普通行用显示名（与旧版 rowNames 兼容），
+   * 末尾空行与时间分隔行用特殊前缀 + 分隔文案，供重新打开面板后再次选中。 */
+  function selectableRowKey(tr) {
+    if (tr.classList.contains('divider-row')) {
+      const inner = tr.querySelector('.divider-inner');
+      return '__DIVIDER__:' + (inner ? inner.textContent : '');
+    }
+    const row = tr._row;
+    if (!row) return '';
+    const parsed = parseBGMID(row.BGMID);
+    const name = getDisplayName(row, parsed) || '';
+    if (name) return name;
+    if (rowIsEmpty(row)) return '__EMPTY__';
+    return '';
+  }
   function saveLastCellState() {
-    const rows = getSelectedRows();
+    const rows = getSelectedTrs();
     if (!rows.length) return;
 
-    const rowNames = [];
+    const rowKeys = [];
     for (const tr of rows) {
-      const row = tr._row;
-      if (!row) continue;
-      const parsed = parseBGMID(row.BGMID);
-      const name = getDisplayName(row, parsed) || '';
-      if (name) rowNames.push(name);
+      const k = selectableRowKey(tr);
+      if (k) rowKeys.push(k);
     }
-    if (!rowNames.length) return;
+    if (!rowKeys.length) return;
 
     const ae = document.activeElement;
     const cell = ae?._acgripCell ?? ae?.closest('td')?._acgripCell;
@@ -5168,7 +5197,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     }
 
     try {
-      localStorage.setItem('acgrip_last_cell', JSON.stringify({ rowNames, colIndex }));
+      localStorage.setItem('acgrip_last_cell', JSON.stringify({ rowNames: rowKeys, rowKeys, colIndex }));
     } catch {}
   }
   function restoreLastCellState() {
@@ -5181,30 +5210,29 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     if (saved && !Array.isArray(saved.rowNames)) {
       saved.rowNames = saved.rowName ? [saved.rowName] : [];
     }
-    const wantedNames = (saved && Array.isArray(saved.rowNames)) ? saved.rowNames : [];
+    const wantedNames = (saved && Array.isArray(saved.rowKeys)) ? saved.rowKeys
+      : (saved && Array.isArray(saved.rowNames)) ? saved.rowNames : [];
     const colIndex = (saved && typeof saved.colIndex === 'number') ? saved.colIndex : 0;
 
-    const nameToTr = new Map();
-    for (const tr of tbody.children) {
-      if (!tr._row) continue;
-      const parsed = parseBGMID(tr._row.BGMID);
-      const name = getDisplayName(tr._row, parsed) || '';
-      if (name && !nameToTr.has(name)) nameToTr.set(name, tr);
+    const keyToTr = new Map();
+    for (const tr of getSelectableTrs()) {
+      const k = selectableRowKey(tr);
+      if (k && !keyToTr.has(k)) keyToTr.set(k, tr);
     }
 
     const selectedTrs = [];
-    for (const name of wantedNames) {
-      const tr = nameToTr.get(name);
+    for (const k of wantedNames) {
+      const tr = keyToTr.get(k);
       if (tr && !selectedTrs.includes(tr)) selectedTrs.push(tr);
     }
 
     if (!selectedTrs.length) {
-      const first = [...tbody.children].find(tr => tr._row);
+      const first = getSelectableTrs()[0];
       if (!first) return;
       selectedTrs.push(first);
     }
 
-    const allTrs = [...tbody.children].filter(tr => tr._row);
+    const allTrs = getSelectableTrs();
     selectedTrs.sort((a, b) => allTrs.indexOf(a) - allTrs.indexOf(b));
 
     _restoringSelection = true;
@@ -5219,11 +5247,9 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     if (colIndex >= 0 && colIndex < focusTr.children.length) td = focusTr.children[colIndex];
     if (!td) td = focusTr.children[0];
     const cell = td?._acgripCell;
-    if (!cell) return;
-
     setTimeout(() => {
-      try { cell.host.focus({ preventScroll: true }); } catch {}
-      try { td.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
+      try { (cell ? cell.host : td)?.focus?.({ preventScroll: true }); } catch {}
+      try { td?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }); } catch {}
     }, 0);
   }
   function isCellEmpty(cell) {
@@ -5780,7 +5806,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     const isDisplayOnly = !!cell.isDisplayOnly;
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (key === 'a' || key === 'A') && !editing) {
       e.preventDefault(); e.stopPropagation();
-      const allTrs = getMainTrs();
+      const allTrs = getSelectableTrs();
       if (allTrs.length) {
         for (const t of allTrs) t.classList.add('row-selected');
         selAnchorTr = tr;
@@ -7155,7 +7181,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
   }
   function makeDividerRow(label, bgColor) {
     const tr = cE('tr'); tr.className = 'divider-row';
-    const td = cE('td'); td.colSpan = headerCols.length;
+    const td = cE('td'); td.colSpan = headerCols.length; td.tabIndex = 0;
     td.style.cssText = `padding:0;border:1px solid #444;background:${bgColor};color:#cfcfcf;font-weight:bold;font-size:12pt;line-height:22px;`;
     const inner = cE('div');
     inner.className = 'divider-inner';
@@ -7178,8 +7204,15 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     return makeDividerRow(`[${String(year).slice(-2)}年${KANJI_MONTH[month]}月${season}]`, getBgByDate(d));
   }
   function rebuildDividerRows() {
-    const selectedRows = new Set();
-    for (const tr of tbody.children) if (tr._row && tr.classList.contains('row-selected')) selectedRows.add(tr._row);
+    const selectedRows = new Set(), selectedDividers = new Set();
+    for (const tr of tbody.children) {
+      if (!tr.classList.contains('row-selected')) continue;
+      if (tr._row) selectedRows.add(tr._row);
+      else if (tr.classList.contains('divider-row')) {
+        const inner = tr.querySelector('.divider-inner');
+        if (inner) selectedDividers.add(inner.textContent);
+      }
+    }
     tbody.querySelectorAll('.divider-row').forEach(el => el.remove());
     const mainRows = [...tbody.children].filter(tr => tr._row);
     if (!mainRows.length) return;
@@ -7265,7 +7298,13 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     /* 空行放到最后（保持可输入） */
     for (const tr of emptyRows) frag.appendChild(tr);
     tbody.innerHTML = ''; tbody.appendChild(frag); applyRowBackgrounds();
-    if (selectedRows.size) for (const tr of tbody.children) if (tr._row && selectedRows.has(tr._row)) tr.classList.add('row-selected');
+    for (const tr of tbody.children) {
+      if (tr._row && selectedRows.has(tr._row)) tr.classList.add('row-selected');
+      else if (tr.classList.contains('divider-row')) {
+        const inner = tr.querySelector('.divider-inner');
+        if (inner && selectedDividers.has(inner.textContent)) tr.classList.add('row-selected');
+      }
+    }
     updateSelectionBorders();
   }
   function applyRowBackground(tr) {
@@ -7543,7 +7582,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
   }
   /* ===== 行选择事件 ===== */
   tbody.addEventListener('mousedown', (e) => {
-    const tr = e.target.closest('tr'); if (!tr || !tr._row) return;
+    const tr = e.target.closest('tr'); if (!isSelectableTr(tr)) return;
     const isControl = e.ctrlKey || e.metaKey;
     const isShift = e.shiftKey;
 
@@ -7588,14 +7627,14 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     if (!selDragging || !selAnchorTr) return;
     const el = document.elementFromPoint(e.clientX, e.clientY);
     const tr = el?.closest('#gmEditOverlay tr');
-    if (!tr || !tr._row) return;
+    if (!isSelectableTr(tr)) return;
     if (tr === selAnchorTr) { clearRowSelection(); tr.classList.add('row-selected'); }
     else selectRange(selAnchorTr, tr);
   });
   document.addEventListener('mouseup', () => { selDragging = false; });
   tbody.addEventListener('focusin', (e) => {
     const tr = e.target.closest('tr');
-    if (!tr || !tr._row) return;
+    if (!isSelectableTr(tr)) return;
     if (!tr.classList.contains('row-selected')) {
       clearRowSelection();
       tr.classList.add('row-selected');
@@ -7896,11 +7935,11 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     if (activeCell?._editing) return;
     const importOv = document.getElementById('importOverlay');
     if (importOv) { importOv.remove(); e.preventDefault(); e.stopPropagation(); return; }
-    const selected = getSelectedRows();
+    const selected = getSelectedTrs();
     if (selected.length > 1) {
       const activeTr = ae?.closest?.('tr');
-      let target = (activeTr && activeTr._row && selected.includes(activeTr)) ? activeTr : selAnchorTr;
-      if (!target || !target._row) target = selected[0];
+      let target = (activeTr && isSelectableTr(activeTr) && selected.includes(activeTr)) ? activeTr : selAnchorTr;
+      if (!target || !selected.includes(target)) target = selected[0];
       selectSingle(target);
       selAnchorTr = target;
       e.preventDefault(); e.stopPropagation();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.7
+// @version      1.12.8
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -805,7 +805,7 @@ function ensureGlobalStyle() {
     /* 顶部浮标里的「标记已查看」：与编辑面板 #gmEditOverlay button 同款样式 */
     #acgrip-view-button {
       background:#2d2d2d; color:#d4d4d4; border:1px solid #444; border-radius:4px;
-      cursor:pointer; padding:2px 10px; font-size:12pt; line-height:1.3;
+      cursor:pointer; padding:2px 10px; font-size:10pt; line-height:1.3;
     }
     #acgrip-view-button:hover { background:#3a3a3a; }
   `;
@@ -968,7 +968,7 @@ function applyTimeTextMode(timeText, inline) {
   /* 内联进 header 时用较小的最小宽（header 宽 1152 内要放 logo+导航+控制台），
    * 旧版单独悬浮维持 320px 更易读。 */
   timeText.style.cssText = 'white-space:pre; text-align:left; display:flex; flex-direction:column; align-items:stretch; '
-    + (inline ? 'min-width:0; max-width:min(60vw, 560px); overflow:hidden;' : 'min-width:320px;');
+    + (inline ? 'min-width:0; max-width:calc(min(100vw, 1167px) - 693px); overflow:hidden;' : 'min-width:320px;');
 }
 /* 把浮标挂到正确位置：新版内联到「控制台」链接前，旧版追加进 header 容器。 */
 function mountDisplay(disp) {
@@ -1100,7 +1100,7 @@ function createViewedButton() {
 }
 function updateViewedButton(btn) {
   btn = btn ?? document.getElementById('acgrip-view-button');
-  if (btn) btn.textContent = '标记已查看';
+  if (btn) btn.textContent = '全部✔';
   updateUnviewedCount();
 }
 /* 当前页「未查看」条数：id 大于 lastViewed 且没被排除（排除条目不再算未查看） */
@@ -2205,7 +2205,7 @@ async function autoReload() {
     const time = `${days ? days+'+' : ''}${Math.floor(remain % (_1d) / _1h)}:${pad(Math.floor(remain % _1h / _1m))}:${pad(Math.floor(remain % _1m / _1s))}`;
     const nextTimeDisplay = `${pad(Math.floor(nextTimeRaw / digits / digits), ' ')}-${pad(Math.floor(nextTimeRaw / digits) % digits)}:${pad(Math.floor(nextTimeRaw % digits))}`;
     document.title = (aired ? aired + '|' : '') + time;
-    renderTimeText(disp.timeText, aired, '@' + last, [`${time} ${next} @ ${nextTimeDisplay}`]);
+    renderTimeText(disp.timeText, aired, '@' + last, [`${time}@${nextTimeDisplay}|${next} `]);
     await sleep(_1s);
   }
   if (!done) return;

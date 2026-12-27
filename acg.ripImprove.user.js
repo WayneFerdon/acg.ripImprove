@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.10
+// @version      1.12.11
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -7200,7 +7200,10 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     );
   }
   function makeQuarterDivider(d, year, month) {
-    const season = month === 1 ? '冬' : month === 4 ? '春' : month === 7 ? '夏' : '秋';
+    const season = month === 1 ? '冬' : month === 4 ? '春' : month === 7 ? '夏' : month === 10 ? '秋' : undefined;
+    const key = `${year}${season}`;
+    if (!season || makeQuarterDivider.prototype.seasons.includes(key)) return;
+    makeQuarterDivider.prototype.seasons.push(key);
     return makeDividerRow(`[${String(year).slice(-2)}年${KANJI_MONTH[month]}月${season}]`, getBgByDate(d));
   }
   function rebuildDividerRows() {
@@ -7265,8 +7268,12 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
       if (dk >= todayKey && dk <= endKey) points.push({ type: 'quarter', date: q.date, year: q.year, month: q.month });
     }
     points.sort((a, b) => a.date - b.date);
+    makeQuarterDivider.prototype.seasons = [];
     for (const pt of points) {
-      if (pt.type === 'quarter') frag.appendChild(makeQuarterDivider(pt.date, pt.year, pt.month));
+      if (pt.type === 'quarter') {
+        const season = makeQuarterDivider(pt.date, pt.year, pt.month);
+        if (season) frag.appendChild(season);
+      }
       else {
         frag.appendChild(makeDayDivider(pt.date));
         const k = dateKey(pt.date), arr = rowsByDate.get(k);
@@ -7282,7 +7289,8 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
       const qStart = Math.floor(d.getMonth() / 3) * 3 + 1;
       const qKeyStr = `${d.getFullYear()}-Q${qStart}`;
       if (qKeyStr !== lastQKey) {
-        frag.appendChild(makeQuarterDivider(new Date(d.getFullYear(), qStart - 1, 1), d.getFullYear(), qStart));
+        const season = makeQuarterDivider(new Date(d.getFullYear(), qStart - 1, 1), d.getFullYear(), qStart);
+        if (season) frag.appendChild(season);
         lastQKey = qKeyStr;
       }
       for (const tr of rowsByDate.get(k)) frag.appendChild(tr);

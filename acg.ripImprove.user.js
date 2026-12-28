@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.11
+// @version      1.12.12
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -2931,7 +2931,7 @@ function computeAirTimeText(row, parsed, delayGetter) {
   const base = `${pad(adjusted.getMonth() + 1)}/${pad(adjusted.getDate())} ${WEEKDAY_LABEL[adjusted.getDay()]}`;
   /* 缺少放送时刻时，用等宽空格补齐 " hh:mm"（6 字符），使播出列与有完整时间的行对齐；
    * 单元格需 white-space:pre，否则 HTML 会折叠连续空格（见 .u-air 样式）。 */
-  if (!hasTime) return `${base}      `;
+  if (!hasTime) return `${base}<text style="position: relative;left: 5px;color:#545454">--:--</text>`;
   const hh = airDate.getHours(), mm = airDate.getMinutes();
   const displayH = hh < 4 ? hh + 24 : hh;
   return `${base} ${pad(displayH)}:${pad(mm)}`;
@@ -3639,7 +3639,7 @@ function showEditDialog() {
     #gmEditOverlay .u-cell input:focus { background:#2f2f2f; }
     #gmEditOverlay .u-cell.c-total, #gmEditOverlay .u-cell.c-air { text-align:center; font-weight:bold; }
     /* 播出列用空格补齐缺失的 hh:mm：必须保留连续空格，否则 HTML 会折叠为单个空格 */
-    #gmEditOverlay .u-cell.c-air { white-space: pre; }
+    #gmEditOverlay .u-cell.c-air { white-space: pre; text-align: left;}
     #gmEditOverlay .u-cell.c-downloaded { color: #9ac; }
     #gmEditOverlay .u-cell input.u-extd.extd-formula {
       font-weight: bold;
@@ -6399,7 +6399,7 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
     }
     const airCell = tr.querySelector('.u-air');
     if (airCell) {
-      airCell.textContent = computeAirTimeText(row, parsed, lookupDelay);
+      airCell.innerHTML = computeAirTimeText(row, parsed, lookupDelay);
       setupContextCopy(airCell, () => airCell.textContent);
     }
     const extW = tr.querySelector('.u-extw');

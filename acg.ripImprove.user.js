@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.15
+// @version      1.12.16
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -1100,7 +1100,7 @@ function toSimp(s) {
   for (const ch of str) out += (_t2sMap.get(ch) || ch);
   return out;
 }
-/* 简 → 繁 反查：把自动生成规则里的每个字扩成「简/繁」等价字符集（含一简对多繁） */
+/* 简 → 繁 反查：整串转换成常见繁体字形，用于生成可读的繁体名称（不生成逐字字符集） */
 let _s2tMap = null;
 function toTradVariants(ch) {
   if (!_s2tMap) {
@@ -1114,23 +1114,34 @@ function toTradVariants(ch) {
   const simp = toSimp(ch);
   return [...new Set([ch, simp, ...(_s2tMap.get(simp) || [])])];
 }
-function variantAwarePattern(text) {
-  const SEP = '[\\s‧·・．.\\-*]*';
-  let out = '', digits = false, needSep = false;
+function toTradLiteral(text) {
+  let out = '';
   for (const ch of String(text ?? '')) {
-    if (/\d/.test(ch)) {
-      if (!digits) { out += (needSep ? SEP : '') + '\\d+'; digits = true; needSep = false; }
-      continue;
-    }
-    digits = false;
-    if (/[\s‧·・．.\-*]/.test(ch)) { needSep = true; continue; }
-    const vs = toTradVariants(ch);
-    out += (needSep ? SEP : '') + (vs.length === 1
-      ? ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      : '[' + vs.map(c => c.replace(/[\\\]^-]/g, '\\$&')).join('') + ']');
-    needSep = true;   /* 允许发布组在名称任意位置插入标点/空格 */
+    const simp = toSimp(ch);
+    const trad = toTradVariants(ch).find(v => v !== ch && v !== simp);
+    out += trad || ch;
   }
   return out;
+}
+/* 自动生成下载规则的名称部分：只列「简体 / 繁体 / 原名」字面量，
+ * 形如 /ANi.*末世孤雄.* - (\d+)/，不做逐字简繁字符集或字间分隔符通配。
+ * 名称含标点/空格时，额外附一份去分隔符的字面量，兼容标题排版差异。 */
+function escapeRegexLiteral(s) {
+  return String(s ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+function autoRuleNamePattern(names) {
+  const variants = [...new Set(names
+    .map(v => String(v ?? '').replace(/\s+/g, ' ').trim())
+    .filter(nameIsDistinct))];
+  if (!variants.length) return '';
+  const all = [...new Set(variants.flatMap(v => [v, toSimp(v)]))];
+  if (all.every(v => toSimp(v) === v)) {
+    /* 条目名本身已是简体：补一份繁体字面量以兼容繁体发布标题 */
+    for (const v of [...all]) all.push(toTradLiteral(v));
+  }
+  const literal = [...new Set(all.flatMap(v => [v, v.replace(/[\s‧·・．.\-*]+/g, '')]))];
+  const patterns = literal.map(escapeRegexLiteral);
+  return patterns.length === 1 ? patterns[0] : `(?:${patterns.join('|')})`;
 }
 /* 名称/中文名称与发布标题比较时，先做繁→简并忽略标点空白差异 */
 function normMatchKey(s) {
@@ -1897,10 +1908,11 @@ async function asyncDownloadTorrents() {
       html = page === 1 ? document.documentElement.outerHTML : await $ajax.fetch(`/page/${page}`);
       const firstPage = page === 1;
       onHandleItems(({ item, found, key, title, href }) => {
-        /* 首页永远全量检查：last 可能已被旧版逻辑推到第二新条目（如 370842），
-         * 若按 `href <= last` 跳过，370840 这类尚未下载的条目就再也不会自动下载。
-         * 翻页页仍按 last 水位停止，避免每次加载扫完所有历史页。 */
-        if (!firstPage && (done = (url2num(href) <= url2num(last)))) return;
+        /* 首页仍全量检查所有条目（last 水位可能过时，跳过会漏掉尚未下载的 370840 等），
+         * 但同样计算 done，避免 last 已高于首页条目时无谓地继续翻页 fetch。
+         * 翻页页按 last 水位停止并跳过旧条目。 */
+        if (url2num(href) <= url2num(last)) done = true;
+        if (!firstPage && done) return;
         if (!found || isDownloaded(found, href)) return;
 
         const bd = getValue('bangumiData') ?? { rows: [] };
@@ -2693,11 +2705,6 @@ function buildInferredTimesFromCurrentPage() {
   return map;
 }
 async function buildInferredTimes(opts = {}) {
-  let waitCount = 0;
-  while (downloadInProgress && waitCount < 60) {
-    await sleep(_1s);
-    waitCount++;
-  }
   /* 显式点「匹配」时，为规则为空的新增条目从发布列表自动生成下载规则 + 资源时间。
    * 自动调度（页面加载）不启用，避免未经确认就新增下载规则。 */
   const bd = opts.allowAutoRule ? getValue('bangumiData') : null;
@@ -2750,24 +2757,28 @@ async function buildInferredTimes(opts = {}) {
         remaining.delete(key); roundHits++;
         saveInferredCache();
       }
-      /* 规则为空的新增行：只认指定发布组（/team/173 = ANi）的链接，
-       * 从带 "- <集数>" 的发布标题生成「发布组 + 名称/中文名称」正则并写入资源时间。
-       * 名称按简繁归一比较、正则逐字兼容简繁字形；
+      /* 规则为空的新增行：只认指定发布组（/team/173 = ANi）且形如
+       * /ANi.*${名称（简体/繁体/原名）}.* - (\d+)/ 的发布链接，写入资源时间。
+       * 名称按简繁归一在「- <集数>」之前的部分比较，生成的规则用字面名称（可选简/繁/原名并列）；
        * 只接受「播出时间前一周 ~ 当前」之间的链接，更早的不尝试匹配。 */
       if (ruleless.length && dt) {
         const teamLink = item.querySelector(`.post-title a.listing-label[href="${AUTO_RULE_TEAM_HREF}"]`);
         if (!teamLink) continue;
-        const teamPattern = String(teamLink.textContent || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const matchTitleKey = normMatchKey(title);
+        const teamPattern = escapeRegexLiteral(String(teamLink.textContent || '').trim());
+        const epMatch = title.match(/ - \d+/);
+        if (!epMatch) continue;
+        const bodyKey = normMatchKey(title.slice(0, epMatch.index));
         const nowMs = Date.now();
         for (let i = ruleless.length - 1; i >= 0; i--) {
           const cand = ruleless[i];
-          if (!cand.tokens.some(tok => matchTitleKey.includes(normMatchKey(tok))) || !/ - \d+/.test(title)) continue;
+          const matched = cand.tokens.filter(tok => bodyKey.includes(normMatchKey(tok)));
+          if (!matched.length) continue;
           const airDate = getAirDate(cand.row, parseBGMID(cand.row.BGMID), null);
           const minDt = airDate ? airDate.getTime() - _1w : -Infinity;
           if (dt < minDt || dt > nowMs + _1m) continue;
-          const escaped = cand.tokens.map(variantAwarePattern).join('|');
-          const rule = `/${teamPattern}.*(?:${escaped}).* - (\\d+)/`;
+          const namePattern = autoRuleNamePattern(matched);
+          if (!namePattern) continue;
+          const rule = `/${teamPattern}.*${namePattern}.* - (\\d+)/`;
           try { if (!new RegExp(rule.slice(1, -1)).test(title)) continue; } catch { continue; }
           const val = timeToDHHMM(dt);
           if (!isDHHMM(val)) continue;
@@ -2782,6 +2793,12 @@ async function buildInferredTimes(opts = {}) {
       if (!remaining.size && !ruleless.length) break;
     }
     if (pageOldest === Infinity || pageOldest < oneWeekAgo) break;
+    /* 当前页已直接匹配完成；只有仍有未命中项、需要翻页 fetch 时才等自动下载结束，
+     * 避免下载流程的翻页请求阻塞当前页的即时匹配。 */
+    if (page === 1) {
+      let waitCount = 0;
+      while (downloadInProgress && waitCount < 60) { await sleep(_1s); waitCount++; }
+    }
     if ((remaining.size || ruleless.length) && page < 50) await sleep(_1s);
   }
   saveInferredCache();

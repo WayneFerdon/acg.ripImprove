@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.13
+// @version      1.12.14
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -1147,6 +1147,44 @@ function toSimp(s) {
   let out = '';
   for (const ch of str) out += (_t2sMap.get(ch) || ch);
   return out;
+}
+/* 简 → 繁 反查：把自动生成规则里的每个字扩成「简/繁」等价字符集（含一简对多繁） */
+let _s2tMap = null;
+function toTradVariants(ch) {
+  if (!_s2tMap) {
+    _s2tMap = new Map();
+    toSimp('');   /* 初始化 _t2sMap */
+    for (const [trad, simp] of _t2sMap) {
+      if (!_s2tMap.has(simp)) _s2tMap.set(simp, new Set());
+      _s2tMap.get(simp).add(trad);
+    }
+  }
+  const simp = toSimp(ch);
+  return [...new Set([ch, simp, ...(_s2tMap.get(simp) || [])])];
+}
+function variantAwarePattern(text) {
+  const SEP = '[\\s‧·・．.\\-*]*';
+  let out = '', digits = false, needSep = false;
+  for (const ch of String(text ?? '')) {
+    if (/\d/.test(ch)) {
+      if (!digits) { out += (needSep ? SEP : '') + '\\d+'; digits = true; needSep = false; }
+      continue;
+    }
+    digits = false;
+    if (/[\s‧·・．.\-*]/.test(ch)) { needSep = true; continue; }
+    const vs = toTradVariants(ch);
+    out += (needSep ? SEP : '') + (vs.length === 1
+      ? ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      : '[' + vs.map(c => c.replace(/[\\\]^-]/g, '\\$&')).join('') + ']');
+    needSep = true;   /* 允许发布组在名称任意位置插入标点/空格 */
+  }
+  return out;
+}
+/* 名称/中文名称与发布标题比较时，先做繁→简并忽略标点空白差异 */
+function normMatchKey(s) {
+  return toSimp(String(s ?? ''))
+    .replace(/[\s‧·・．.。、，,;；:：\-–—_/\\()（）\[\]【】「」『』〈〉《》~～!！?？'"“”‘’]/g, '')
+    .toLowerCase();
 }
 
 /* ===== 排除规则（只作用于「未查看」，不影响 torrent 下载） =====
@@ -2708,14 +2746,25 @@ function buildInferredTimesFromCurrentPage() {
   if (Object.keys(map).length) saveInferredCache();
   return map;
 }
-async function buildInferredTimes() {
+async function buildInferredTimes(opts = {}) {
   let waitCount = 0;
   while (downloadInProgress && waitCount < 60) {
     await sleep(_1s);
     waitCount++;
   }
+  /* 显式点「匹配」时，为规则为空的新增条目从发布列表自动生成下载规则 + 资源时间。
+   * 自动调度（页面加载）不启用，避免未经确认就新增下载规则。 */
+  const bd = opts.allowAutoRule ? getValue('bangumiData') : null;
+  const ruleless = (bd && Array.isArray(bd.rows)) ? bd.rows
+    .filter(r => r && !rowIsEmpty(r) && !String(r.规则 ?? '').trim())
+    .map(r => {
+      const p = parseBGMID(r.BGMID);
+      const tokens = [...new Set([effective(r, '中文', p), effective(r, '名称', p)]
+        .map(v => String(v ?? '').trim()).filter(nameIsDistinct))];
+      return tokens.length ? { row: r, tokens } : null;
+    }).filter(Boolean) : [];
   const allPending = Object.keys(trackingItems).filter(k => !isDHHMM(trackingItems[k]) && isRuleInferable(k));
-  if (!allPending.length) return { ...inferredTimesCache };
+  if (!allPending.length && !ruleless.length) return { ...inferredTimesCache };
   if (inferenceStatus.scanning || _inferScannedThisSession) {
     const cur = {};
     for (const k of allPending) if (inferredTimesCache[k]) cur[k] = inferredTimesCache[k];
@@ -2723,15 +2772,15 @@ async function buildInferredTimes() {
   }
   inferenceStatus = { ...inferenceStatus, scanning: true };
   const stillPending = allPending.filter(k => !isDHHMM(trackingItems[k]) && !inferredTimesCache[k] && isRuleInferable(k));
-  if (!stillPending.length) {
+  if (!stillPending.length && !ruleless.length) {
     _inferScannedThisSession = true;
     inferenceStatus = { ...inferenceStatus, phase: 'done', pending: 0, found: 0, page: 0, message: '全部命中缓存', scanning: false };
     return { ...inferredTimesCache };
   }
   const oneWeekAgo = Date.now() - _1w;
   const remaining = new Set(stillPending);
-  let page = 0, roundHits = 0;
-  while (remaining.size && page < 50) {
+  let page = 0, roundHits = 0, ruleHits = 0;
+  while ((remaining.size || ruleless.length) && page < 50) {
     page++;
     inferenceStatus = { ...inferenceStatus, phase: 'fetching', page, pending: remaining.size, found: roundHits, message: `扫描第 ${page} 页…` };
     let html, doc;
@@ -2755,14 +2804,43 @@ async function buildInferredTimes() {
         remaining.delete(key); roundHits++;
         saveInferredCache();
       }
-      if (!remaining.size) break;
+      /* 规则为空的新增行：从带 "- <集数>" 的发布标题生成通用正则并写入资源时间。
+       * 名称/中文名称按简繁归一比较，生成的正则逐字兼容简繁字形；
+       * 只接受「播出时间前一周 ~ 当前」之间的链接，更早的不尝试匹配。 */
+      if (ruleless.length && dt) {
+        const matchTitleKey = normMatchKey(title);
+        const nowMs = Date.now();
+        for (let i = ruleless.length - 1; i >= 0; i--) {
+          const cand = ruleless[i];
+          if (!cand.tokens.some(tok => matchTitleKey.includes(normMatchKey(tok))) || !/ - \d+/.test(title)) continue;
+          const airDate = getAirDate(cand.row, parseBGMID(cand.row.BGMID), null);
+          const minDt = airDate ? airDate.getTime() - _1w : -Infinity;
+          if (dt < minDt || dt > nowMs + _1m) continue;
+          const escaped = cand.tokens.map(variantAwarePattern).join('|');
+          const rule = `/.*(?:${escaped}).* - (\\d+)/`;
+          try { if (!new RegExp(rule.slice(1, -1)).test(title)) continue; } catch { continue; }
+          const val = timeToDHHMM(dt);
+          if (!isDHHMM(val)) continue;
+          cand.row.规则 = rule;
+          cand.row.资源 = String(val);
+          ruleless.splice(i, 1);
+          ruleHits++;
+          console.log('[匹配] 自动生成下载规则', { name: cand.tokens[0], rule, dhhmm: val });
+        }
+        if (ruleHits) { setValue('bangumiData', bd); loadDatas(); }
+      }
+      if (!remaining.size && !ruleless.length) break;
     }
     if (pageOldest === Infinity || pageOldest < oneWeekAgo) break;
-    if (remaining.size && page < 50) await sleep(_1s);
+    if ((remaining.size || ruleless.length) && page < 50) await sleep(_1s);
   }
   saveInferredCache();
   _inferScannedThisSession = true;
-  inferenceStatus = { phase: 'done', pending: remaining.size, found: roundHits, page, message: `扫描 ${page} 页：命中 ${roundHits} 条，仍未命中 ${remaining.size} 条`, scanning: false };
+  inferenceStatus = {
+    phase: 'done', pending: remaining.size, found: roundHits, page,
+    message: `扫描 ${page} 页：命中 ${roundHits} 条，新增规则 ${ruleHits} 条，仍未命中 ${remaining.size} 条`,
+    scanning: false,
+  };
   return { ...inferredTimesCache };
 }
 function syncNextEpisode(key, title) {
@@ -4927,6 +5005,22 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
   function refreshDialogTableDisplay() {
     try {
       appendMissingRowsFromStorage();
+      /* 「匹配」自动生成规则后，同步到面板里已存在（规则原本为空）的行 */
+      const bdNow = getValue('bangumiData');
+      const storedRows = (bdNow && Array.isArray(bdNow.rows)) ? bdNow.rows : [];
+      for (const tr of tbody.querySelectorAll('tr')) {
+        if (!tr._row || String(tr._row.规则 ?? '').trim()) continue;
+        const myKeys = rowIdentityKeysOf(tr._row);
+        const stored = storedRows.find(r => r && (
+          (myKeys.length && rowIdentityKeysOf(r).some(k => myKeys.includes(k)))
+          || (!myKeys.length && rowCompareKey(r) === rowCompareKey(tr._row))
+        ));
+        if (!stored || !String(stored.规则 ?? '').trim()) continue;
+        tr._row.规则 = String(stored.规则);
+        tr._row.资源 = stored.资源;
+        const ruleInp = tr.querySelector('.u-rule'); if (ruleInp) ruleInp.value = String(stored.规则);
+        const resInp = tr.querySelector('.u-res'); if (resInp) resInp.value = String(stored.资源 ?? '');
+      }
       for (const tr of tbody.querySelectorAll('tr')) if (tr._row) updateDerived(tr);
       scheduleRefresh();
     } catch (e) { console.error('刷新表格显示失败', e); }
@@ -4966,10 +5060,11 @@ BGMID 列：显示层合并文本 + 链接（🔗），点单元格或 ✎ 进�
       inferredTimesCache = {}; _inferredCacheLoaded = true; _inferScannedThisSession = false;
       saveInferredCache();
       inferenceStatus = { phase: 'idle', pending: 0, found: 0, page: 0, message: '正在重新匹配…', scanning: false };
-      const more = await buildInferredTimes();
+      const more = await buildInferredTimes({ allowAutoRule: true });
       for (const k in more) inferredTimes[k] = more[k];
       refreshDialogTableDisplay();
-      showToast(`匹配完成：命中 ${Object.keys(more || {}).length} 条`);
+      const rulesN = inferenceStatus.message.match(/新增规则 (\d+) 条/)?.[1] || '0';
+      showToast(`匹配完成：命中 ${Object.keys(more || {}).length} 条，新增规则 ${rulesN} 条`);
     } catch (e) {
       console.error('匹配失败', e);
       showToast('匹配失败：' + (e && e.message || e));

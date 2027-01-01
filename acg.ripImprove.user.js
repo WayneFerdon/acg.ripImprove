@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.16
+// @version      1.12.17
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -3220,48 +3220,51 @@ function waitForBgmInfoLine(subjectId, timeout = 8 * _1s, interval = 150) {
       [...host.querySelectorAll('a')].find(a => (a.textContent || '').trim().startsWith(subjectId + ','));
   }, timeout, interval);
 }
-/* 条目页是否已把该 subject 标为「在看」。
- * 真实 subject 页结构：#panelInterestWrapper 下 .interest_now.do / .SidePanel.do-border /
- * 已勾选的 #do（value=3）。部分页面/旧结构才有 .secTab 的 selected/focus。 */
-function bgmSubjectMarkedWatching(doc = document) {
-  if (!doc || !doc.querySelector) return false;
+/* 条目页收藏盒状态（与单集 watched 标记无关）：
+ * 'wish'(想看) / 'collect'(看过) / 'do'(在看) / 'on_hold'(搁置) / 'drop'(抛弃) / null(未收藏或未登录)。
+ * 真实 subject 页结构：#panelInterestWrapper 下 .interest_now.<status> /
+ * .SidePanel.<status>-border / 已勾选的 #<status>（value=1..5）。 * 部分页面/旧结构才有 .secTab 的 selected/focus。 */
+const BGM_INTEREST_STATES = [
+  ['do',      'do-border',      /在看/],
+  ['collect', 'collect-border', /看过|读过|玩过|听过/],
+  ['drop',    'drop-border',    /抛弃|弃坑|不想看/],
+  ['on_hold', 'on_hold-border', /搁置/],
+  ['wish',    'wish-border',    /想看|想读|想玩|想听/],
+];
+const BGM_INTEREST_VALUES = { 1: 'wish', 2: 'collect', 3: 'do', 4: 'on_hold', 5: 'drop',
+  wish: 'wish', collect: 'collect', do: 'do', on_hold: 'on_hold', drop: 'drop' };
+function bgmSubjectInterestStatus(doc = document) {
+  if (!doc || !doc.querySelector) return null;
   const panel = doc.querySelector('#panelInterestWrapper, .panelInterestWrapper');
   if (panel) {
     const nowEl = panel.querySelector('.interest_now');
-    if (nowEl) return nowEl.classList.contains('do') || /在看/.test((nowEl.textContent || '').trim());
+    if (nowEl) {
+      const cls = String(nowEl.className || ''), txt = String(nowEl.textContent || '').trim();
+      for (const [state, , labelRe] of BGM_INTEREST_STATES) {
+        if (new RegExp(`(?:^|\\s)${state}(?:\\s|$)`).test(cls) || labelRe.test(txt)) return state;
+      }
+    }
     const borderEl = panel.querySelector('.SidePanel[class*="-border"]');
-    if (borderEl) return borderEl.classList.contains('do-border');
+    if (borderEl) {
+      const cls = String(borderEl.className || '');
+      for (const [state, borderCls] of BGM_INTEREST_STATES) if (cls.includes(borderCls)) return state;
+    }
     const checked = panel.querySelector('.collectType input[name="interest"]:checked');
-    if (checked) return checked.id === 'do' || String(checked.value) === '3';
+    if (checked) return BGM_INTEREST_VALUES[String(checked.value)] || BGM_INTEREST_VALUES[checked.id] || null;
+    return null;
   }
   const links = [...doc.querySelectorAll('.secTab li a')];
-  if (!links.length) return false;
-  const a = links.find(x => /在看/.test((x.textContent || '').trim())) || links[2];
-  if (!a) return false;
-  return a.classList.contains('selected') || a.classList.contains('focus') ||
-    (a.parentElement && a.parentElement.classList.contains('selected'));
-}
-/* 条目页是否已把该 subject 的「收藏状态」标为看过。
- * 只看收藏盒（.interest_now.collect / .SidePanel.collect-border / #collect:checked），
- * 绝不读集数标记（.epBtnWatched / #watchedeps），两者是互相独立的状态。 */
-function bgmSubjectMarkedCollected(doc = document) {
-  if (!doc || !doc.querySelector) return false;
-  const panel = doc.querySelector('#panelInterestWrapper, .panelInterestWrapper');
-  if (panel) {
-    const nowEl = panel.querySelector('.interest_now');
-    if (nowEl) return nowEl.classList.contains('collect') || /看过|读过|玩过|听过/.test((nowEl.textContent || '').trim());
-    const borderEl = panel.querySelector('.SidePanel[class*="-border"]');
-    if (borderEl) return borderEl.classList.contains('collect-border');
-    const checked = panel.querySelector('.collectType input[name="interest"]:checked');
-    if (checked) return checked.id === 'collect' || String(checked.value) === '2';
+  if (!links.length) return null;
+  for (const [state, , labelRe] of BGM_INTEREST_STATES) {
+    const a = links.find(x => labelRe.test((x.textContent || '').trim()));
+    if (a && (a.classList.contains('selected') || a.classList.contains('focus') ||
+      (a.parentElement && a.parentElement.classList.contains('selected')))) return state;
   }
-  const links = [...doc.querySelectorAll('.secTab li a')];
-  if (!links.length) return false;
-  const a = links.find(x => /看过|读过|玩过|听过/.test((x.textContent || '').trim()));
-  if (!a) return false;
-  return a.classList.contains('selected') || a.classList.contains('focus') ||
-    (a.parentElement && a.parentElement.classList.contains('selected'));
+  return null;
 }
+function bgmSubjectMarkedWatching(doc = document) { return bgmSubjectInterestStatus(doc) === 'do'; }
+function bgmSubjectMarkedCollected(doc = document) { return bgmSubjectInterestStatus(doc) === 'collect'; }
+function bgmSubjectMarkedDropped(doc = document) { return bgmSubjectInterestStatus(doc) === 'drop'; }
 function rowIsEmpty(r) {
   if (!r) return true;
   const keys = ['下集','中文','名称','年','开播','放送','最大','初始','前季','更新','BGMID','BGMIDURL','资源','规则','延周','延日','已下载'];
@@ -3436,7 +3439,20 @@ async function refreshExistingBgmInfo() {
   if (changed) setValue('bangumiData', bd);
   return changed;
 }
+let _bgmSubjectSyncRunning = false, _bgmSubjectSyncAgain = false;
 async function updateFromBangumiSubjectPage() {
+  if (_bgmSubjectSyncRunning) { _bgmSubjectSyncAgain = true; return; }
+  _bgmSubjectSyncRunning = true;
+  try { await syncFromBangumiSubjectPage(); }
+  finally {
+    _bgmSubjectSyncRunning = false;
+    if (_bgmSubjectSyncAgain) {
+      _bgmSubjectSyncAgain = false;
+      updateFromBangumiSubjectPage().catch(e => console.error('[SubjectPage] error:', e));
+    }
+  }
+}
+async function syncFromBangumiSubjectPage() {
   const m = window.location.href.match(/\/subject\/(\d+)/);
   if (!m) return;
   const subjectId = m[1];
@@ -3457,10 +3473,12 @@ async function updateFromBangumiSubjectPage() {
   const bd = getValue('bangumiData');
   if (!bd || !Array.isArray(bd.rows)) return;
 
-  /* 收藏盒标为「看过」：直接移除该 subject 在表格中的全部记录。
-   * 判定只依据收藏状态（bgmSubjectMarkedCollected），与单集 watched 标记无关；
+  /* 收藏盒标为「看过」或「抛弃」：移除该 subject 在表格中的全部记录。
+   * 判定只依据收藏状态（bgmSubjectInterestStatus），与单集 watched 标记无关；
    * 信息行已在上面补写，删除不受元数据回写影响。 */
-  if (bgmSubjectMarkedCollected(document)) {
+  const interestStatus = bgmSubjectInterestStatus(document);
+  if (interestStatus === 'collect' || interestStatus === 'drop') {
+    const statusName = interestStatus === 'drop' ? '抛弃' : '看过';
     const before = bd.rows.length;
     /* 不硬删除：整行移入脏数据区（带移除时间），正式 rows 中立刻移除，
      * 因此显示/计算都不再参与；满 3 个月后由 loadDatas 真正清除。
@@ -3474,11 +3492,11 @@ async function updateFromBangumiSubjectPage() {
       for (const row of removedRows) trash.rows.push({ removedAt: at, data: row });
       pruneExpiredTrash(bd, at);
       setValue('bangumiData', bd);
-      console.log('[SubjectPage] 已标为看过，移入脏数据区', subjectId, `(移除 ${removed} 行；保留 ${TRASH_TTL_MS / _1d} 天)`,
+      console.log(`[SubjectPage] 已标为${statusName}，移入脏数据区`, subjectId, `(移除 ${removed} 行；保留 ${TRASH_TTL_MS / _1d} 天)`,
         removedRows.map(r => `${r.规则 || ''} | ${r.BGMID || ''}`).join(' ; '));
-      showToast(`已移除看过的条目（${removed} 行，保留 90 天可恢复）`);
+      showToast(`已移除${statusName}的条目（${removed} 行，保留 90 天可恢复）`);
     } else {
-      console.log('[SubjectPage] 已标为看过，表格无对应记录', subjectId);
+      console.log(`[SubjectPage] 已标为${statusName}，表格无对应记录`, subjectId);
     }
     return;
   }
@@ -3501,7 +3519,7 @@ async function updateFromBangumiSubjectPage() {
   }
 
   /* 表格没有但该条目已标为「在看」：与首页在看模块一致，直接新增一行。 */
-  if (!target && bgmSubjectMarkedWatching(document)) {
+  if (!target && interestStatus === 'do') {
     if (bd.rows.length && rowIsEmpty(bd.rows[bd.rows.length - 1])) target = bd.rows[bd.rows.length - 1];
     else { target = {}; bd.rows.push(target); }
     Object.assign(target, {
@@ -9037,6 +9055,32 @@ async function runBangumiHomeAutoMark() {
     成功_方式prgText: stats.prgText,
   });
 }
+
+/* Bangumi 条目页收藏状态变化时实时同步表格条目：
+ * 「修改收藏」/「删除」是页内 AJAX，只替换 #panelInterestWrapper 内部 DOM，
+ * 不会触发 document.documentElement 直接子节点的 MutationObserver。
+ * 这里观察 body 子树，只在收藏状态真正改变时防抖触发一次表格同步；
+ * updateFromBangumiSubjectPage 自带并发去重，避免与启动时的同步互相覆盖。 */
+(function setupBgmSubjectStatusWatch() {
+  if (!isBangumiHomeHost() || !/^\/subject\/\d+/.test(location.pathname)) return;
+  if (typeof MutationObserver === 'undefined') return;
+  const root = document.body || document.documentElement;
+  if (!root) return;
+  let lastStatus = bgmSubjectInterestStatus(document), timer = null;
+  const onStatusChange = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      updateFromBangumiSubjectPage().catch(e => console.error('[SubjectPage] watch error:', e));
+    }, 300);
+  };
+  new MutationObserver(() => {
+    const st = bgmSubjectInterestStatus(document);
+    if (st === lastStatus) return;
+    lastStatus = st;
+    onStatusChange();
+  }).observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'checked'] });
+})();
 
 /* 启动 */
 if (isBangumiHomeHost()) {

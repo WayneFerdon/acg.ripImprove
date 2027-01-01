@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         acg.ripImprove
 // @namespace    http://tampermonkey.net/
-// @version      1.12.14
+// @version      1.12.15
 // @description  acg.rip torrent auto download（记录列支持外部脚本推送的只读备注；外部脚本更新下集时按“已保存”刷新面板并重新排序；Bangumi 同步只认首页「在看」模块；新增排除规则（✘ 开关：数字转 \d+、仅作用于「未查看」、再点即取消并 24 小时后删记录、180 天未命中自动失效；仅区间内变暗，未查看边界最旧一条标浅蓝））
 // @author       WayneFerdon
 // @include      *acg.rip*
@@ -32,6 +32,8 @@ const url2num = url => 1 * `${url ?? ''}`.replace('/t/', '');
 const WEEKDAY_LABEL = ['日七', '月一', '火二', '水三', '木四', '金五', '土六'];
 const KANJI_MONTH = { 1: '一', 4: '四', 7: '七', 10: '十' };
 const UPDATED_KEY = 'updated', LAST_KEY = 'last', BANGUMI_INTERVAL = _1d;
+/* 「匹配」按名称自动生成下载规则时，只认指定发布组（默认 /team/173 = ANi）的发布 */
+const AUTO_RULE_TEAM_HREF = '/team/173';
 const DRAFT_KEY = 'acgrip_draft_edit';
 const IS_ACGRIP_PAGE = /acg\.rip/i.test(location.hostname);
 
@@ -51,15 +53,12 @@ const PANEL_OPEN_KEY = 'acgrip_panel_open';
 
 const $ajax = initAjax();
 new MutationObserver(muts => muts.forEach(onHandle)).observe(document.documentElement, { childList: true });
-/* ===== 页面内跳转（Turbolinks / SPA）后的 UI 状态恢复 =====
- * acg.rip 用 Turbolinks 做页内跳转（/page/N、index 等），不会重新触发 DOMContentLoaded，
- * 脚本也不会重跑，但 document.body 会被整体替换 → 挂在 body 上的编辑面板、时间浮标会失联。
- * 因此沿用「页面链接着色」（onHandle + MutationObserver）的触发时机来检测导航并恢复：
- *   - URL 变化 或 document.body 被替换 → 判定发生了一次页内跳转
- *   - 防抖 300ms 后统一恢复，避免 Turbolinks 分阶段替换 DOM 时重复重建
- * 同时监听 turbolinks:* / popstate / pageshow，覆盖前进后退与 bfcache。 */
+/* ===== 页面内跳转（Vue Router SPA）后的 UI 状态恢复 =====
+ * 新版 acg.rip 用 Vue Router（history.pushState/replaceState）做页内跳转，
+ * 不会重新触发 DOMContentLoaded，脚本也不会重跑；#app 内部 DOM 被替换后需恢复浮标与列表着色。
+ * 同时监听 popstate / hashchange / pageshow，覆盖前进后退与 bfcache。 */
 var _spaLastUrl = null, _spaLastBody = null, _spaTimer = null;
-var SPA_NAV_EVENTS = ['turbolinks:load', 'turbolinks:render', 'turbolinks:visit', 'popstate', 'hashchange', 'pageshow'];
+var SPA_NAV_EVENTS = ['popstate', 'hashchange', 'pageshow'];
 /** 面板是否需要重建（恢复"打开"状态） */
 function spaUiPanelShouldReopen() {
   if (_gmEditOverlay) {
@@ -147,15 +146,15 @@ function spaUiRestoreTick(force) {
   /* 首次（等同页面加载完）也走同一条恢复路径 */
   spaUiRestoreTick(true);
 })();
-/* 列表 DOM 变化监听：新版 Vue 路由切换只替换 #app 内部 DOM（documentElement 的直接子节点
- * 不变），原来的 MutationObserver 捕捉不到 → 切换页面后条目不再着色。
- * 这里额外观察 body 子树，只在「行元素 (article/tr) 增删」时节流重画高亮并守护浮标挂载。 */
+/* 列表 DOM 变化监听：Vue 路由切换只替换 #app 内部 DOM（documentElement 的直接子节点
+ * 不变），顶部的 MutationObserver 捕捉不到 → 切换页面后条目不再着色。
+ * 这里观察 body 子树，只在「article 卡片增删」时节流重画高亮并守护浮标挂载。 */
 (function setupListMutationWatch() {
   if (!IS_ACGRIP_PAGE) return;
   if (typeof MutationObserver === 'undefined') return;
   const hasRow = (muts) => {
     const hit = (node) => node && node.nodeType === 1 &&
-      ((node.matches && node.matches('article, tr')) || (node.querySelector && node.querySelector('article, tr')));
+      ((node.matches && node.matches('article')) || (node.querySelector && node.querySelector('article')));
     for (const m of muts) {
       for (const n of m.addedNodes) if (hit(n)) return true;
       for (const n of m.removedNodes) if (hit(n)) return true;
@@ -178,10 +177,9 @@ function spaUiRestoreTick(force) {
     }, 80);
   };
   const start = () => {
-    const root = document.body || document.documentElement;
-    if (!root) return;
+    if (!document.body) return;
     new MutationObserver((muts) => { if (hasRow(muts)) scheduleRefresh(); })
-      .observe(root, { childList: true, subtree: true });
+      .observe(document.body, { childList: true, subtree: true });
   };
   if (document.body) start();
   else document.addEventListener('DOMContentLoaded', start, { once: true });
@@ -246,7 +244,7 @@ window.addEventListener('resize', handleGlobalResize);
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (!IS_ACGRIP_PAGE) return;
-  /* 必须是「还在文档里」的面板才算已打开：Turbolinks 换 body 后旧引用会变成游离节点 */
+  /* 必须是「还在文档里」的面板才算已打开：SPA 导航后旧引用可能变成游离节点 */
   if (_gmEditOverlay && _gmEditOverlay.isConnected && _gmEditOverlay.style.display !== 'none') return;
   if (document.getElementById('importOverlay')) return;
   const ae = document.activeElement;
@@ -796,9 +794,7 @@ function ensureGlobalStyle() {
     /* 已排除行用站点主题自己的 muted 色（浅色 #777 / 深色 #a0afc0），
      * 而不是旧版暗色主题下的白字；叠加原有 0.55 变淡，操作区不受影响。 */
     article.acgrip-excluded > :not(.post-actions),
-    article.acgrip-excluded > :not(.post-actions) a,
-    tr.acgrip-excluded > td:not(.action),
-    tr.acgrip-excluded > td:not(.action) a {
+    article.acgrip-excluded > :not(.post-actions) a {
       color: var(--color-muted, #777) !important;
     }
     article .post-actions > .sr-only { order: 99; }
@@ -814,10 +810,9 @@ function ensureGlobalStyle() {
 }
 
 /* ===== 列表就绪后的自动化（自动推进 / 自动下载 / 自动排除过期检查）=====
- * 旧版 onHandle 依赖 document.documentElement 的 childList 变化触发，且假定执行时
- * 列表已在 DOM 中。新版 Vue 页面只替换 #app 内部，脚本可能早于列表渲染执行，导致
- * 自动推进、自动下载、自动排除一律不跑。统一收敛到本入口，由 onHandle、SPA 恢复
- * 和列表 MutationObserver 共同调用；每个页面实例只跑一次，避免重复下载/重复推进。 */
+ * Vue 页面只替换 #app 内部，脚本可能早于列表渲染执行，导致自动推进、自动下载、
+ * 自动排除一律不跑。统一收敛到本入口，由 onHandle、SPA 恢复和列表 MutationObserver
+ * 共同调用；每个页面实例只跑一次，避免重复下载/重复推进。 */
 let _automationPageKey = null;
 function isAutoDownloadHome() {
   return /^https?:\/\/(?:www\.)?acg\.rip\/(?:(?:page\/1\/?)|(?:\?[^#]*)?)?(?:#.*)?$/i
@@ -855,7 +850,7 @@ function onHandle() {
   onHandleItems(setDisplayHighlight);
   ensureListAutomation('onHandle');
   setTimeHover();
-  /* 页内跳转（Turbolinks，无 onload）检测：与链接着色同一触发时机 */
+  /* 页内跳转（Vue Router，无 onload）检测：与链接着色同一触发时机 */
   try { spaUiRestoreTick(); } catch (e) { console.error('[spaUiRestore] tick', e); }
   if (/^https?:\/\/(bangumi\.tv|bgm\.tv)\/subject\/\d+/.test(window.location.href)) {
     updateFromBangumiSubjectPage().catch(e => console.error('[SubjectPage] error:', e));
@@ -941,58 +936,39 @@ function performDailyTableRefresh() {
   }
 })();
 
-/* ===== 悬浮显示 =====
- * 旧版（Bootstrap）：header.navbar > .container，导航栏右侧有 #session-bar；
- *   浮标是 position:fixed 单独悬浮，按 #session-bar 的位置贴右。
- * 新版（Vue，2026-12）：header.sticky > div.mx-auto，无 .container 也无 #session-bar。
- *   改为「内联」：把浮标直接插进 header 容器、放在「控制台」链接（a[href="/ncp/"]）左侧，
- *   随 sticky 顶部栏一起固定；不再用 position:fixed 单独悬浮。
- *   旧版没有 /ncp/ 链接，可用它来区分两套布局。 */
-const DISPLAY_HOST_SELECTOR = 'header > .container, header > div.mx-auto, header > div';
+/* ===== 顶部栏内联倒计时显示 =====
+ * 新版 Vue 页面：header.sticky > div.mx-auto，浮标直接插进 header 容器、
+ * 放在「控制台」链接（a[href="/ncp/"]）左侧，随 sticky 顶部栏一起固定。 */
+const DISPLAY_HOST_SELECTOR = 'header > div.mx-auto';
 function getDisplayHost() {
   return document.querySelector(DISPLAY_HOST_SELECTOR) ?? document.querySelector('header') ?? document.body;
 }
 function getNcpLink() { return document.querySelector('header a[href="/ncp/"]'); }
-function isInlineDisplay() { return !document.getElementById('session-bar') && !!getNcpLink(); }
-/* 浮标（及其时间文本）的样式：新版内联进 header 随顶部栏固定，旧版 fixed 单独悬浮。 */
-function applyDisplayMode(disp, inline) {
+function applyDisplayMode(disp) {
   if (!disp) return;
-  disp.style.cssText = inline
-    /* 新版内联进 header：随 sticky 顶部栏一起固定，不单独悬浮 */
-    ? 'position:static;flex:0 0 auto;display:inline-flex;flex-direction:row;align-items:center;gap:6px;background:rgba(0,0,0,0.6);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-family:monospace;line-height:1.4;cursor:pointer;white-space:pre;max-width:100%;min-width:0;'
-    /* 旧版：单独悬浮在 header 右侧 */
-    : 'z-index: 2000;position:fixed;z-index:9998;display:inline-flex;flex-direction:row;align-items:center;gap:6px;background:rgba(0,0,0,0.6);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-family:monospace;line-height:1.4;cursor:pointer;white-space:pre';
+  disp.style.cssText = 'position:static;flex:0 0 auto;display:inline-flex;flex-direction:row;align-items:center;gap:6px;background:rgba(0,0,0,0.6);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-family:monospace;line-height:1.4;cursor:pointer;white-space:pre;max-width:100%;min-width:0;';
 }
-function applyTimeTextMode(timeText, inline) {
+function applyTimeTextMode(timeText) {
   if (!timeText) return;
-  /* 内联进 header 时用较小的最小宽（header 宽 1152 内要放 logo+导航+控制台），
-   * 旧版单独悬浮维持 320px 更易读。 */
   timeText.style.cssText = 'white-space:pre; text-align:left; display:flex; flex-direction:column; align-items:stretch; '
-    + (inline ? 'min-width:0; max-width:calc(min(100vw, 1167px) - 693px); overflow:hidden;' : 'min-width:320px;');
+    + 'min-width:0; max-width:calc(min(100vw, 1167px) - 693px); overflow:hidden;';
 }
-/* 把浮标挂到正确位置：新版内联到「控制台」链接前，旧版追加进 header 容器。 */
 function mountDisplay(disp) {
   if (!disp) return;
-  if (isInlineDisplay()) {
-    const ncp = getNcpLink();
-    if (ncp && ncp.parentNode) { ncp.parentNode.insertBefore(disp, ncp); return; }
-    const host = getDisplayHost();
-    if (host) host.appendChild(disp);
-    return;
-  }
+  const ncp = getNcpLink();
+  if (ncp && ncp.parentNode) { ncp.parentNode.insertBefore(disp, ncp); return; }
   const host = getDisplayHost();
   if (host) host.appendChild(disp);
 }
-/* 浮标守护：新版 Vue 路由切换会 patch 掉插进 header 的浮标（节点脱离文档），
+/* 浮标守护：Vue 路由切换会 patch 掉插进 header 的浮标（节点脱离文档），
  * 或初次渲染时浮标落在了错误位置。这里检测并重新挂载/纠正样式。 */
 function ensureDisplayMounted() {
   if (!display) return;
   const ncp = getNcpLink();
   if (ncp) {
-    /* 新版：应紧挨「控制台」链接左侧、且为内联样式（position:static） */
     if (ncp.previousElementSibling !== display || display.style.position !== 'static') {
-      applyDisplayMode(display, true);
-      applyTimeTextMode(display.timeText, true);
+      applyDisplayMode(display);
+      applyTimeTextMode(display.timeText);
       mountDisplay(display);
     }
   } else if (!display.isConnected) {
@@ -1000,11 +976,10 @@ function ensureDisplayMounted() {
   }
 }
 function getDisplay() {
-  if (display?.isConnected) { positionDisplay(display); return display; }
+  if (display?.isConnected) return display;
   display = cE('span');
   display.id = 'acgrip-display';
-  const inline = isInlineDisplay();
-  applyDisplayMode(display, inline);
+  applyDisplayMode(display);
   display.title = '点击编辑GM存储数据（Ctrl+点击清空推断缓存）';
   display.addEventListener('click', showEditDialog);
   display.addEventListener('click', (e) => {
@@ -1027,42 +1002,19 @@ function getDisplay() {
   display.appendChild(unviewedCount);
   const timeText = cE('div');
   timeText.id = 'acgrip-time-text';
-  applyTimeTextMode(timeText, inline);
+  applyTimeTextMode(timeText);
   display.appendChild(timeText);
   display.timeText = timeText;
-  if (inline) {
-    /* 新版内联：插到 header 里的「控制台」链接前，随顶部栏一起固定。
-     * 不再单独悬浮，因此不需要 positionDisplay 计算（resize/scroll 走空操作）。 */
-    mountDisplay(display);
-    bindDisplayPositioning(display);
-  } else {
-    mountDisplay(display);
-    bindDisplayPositioning(display);
-    positionDisplay(display);
-  }
+  mountDisplay(display);
+  bindDisplayPositioning(display);
   updateViewedButton(btn);
   return display;
 }
-function positionDisplay(disp = display) {
-  if (!disp?.isConnected) return;
-  /* 新版内联进 header：定位由 flex 布局决定，不做固定定位计算。 */
-  if (isInlineDisplay()) return;
-  const bar = document.getElementById('session-bar');
-  if (!bar) return;
-  const rect = bar.getBoundingClientRect();
-  disp.style.top = `${Math.max(0, rect.top)}px`;
-  disp.style.right = `${Math.max(0, window.innerWidth - rect.left - 8)}px`;
-  disp.style.left = 'auto';
-}
-function bindDisplayPositioning(disp) {
-  let scheduled = false;
-  const schedule = () => { if (scheduled) return; scheduled = true; requestAnimationFrame(() => { scheduled = false; positionDisplay(disp); }); };
-  window.addEventListener('resize', schedule);
-  window.addEventListener('scroll', schedule, true);
+function positionDisplay() { /* 内联进 header，定位由 flex 布局决定 */ }
+function bindDisplayPositioning() {
   setInterval(() => {
     /* Vue 可能 patch 掉插进 header 的浮标：每次 tick 检查一次并重新挂载 */
     try { ensureDisplayMounted(); } catch {}
-    schedule();
     try { updateUnviewedCount(); } catch (e) {}
   }, _1s);
 }
@@ -1480,8 +1432,7 @@ function ensureExcludeButton(item, action) {
    * 不能被排除样式盖掉；是否已排除看 ✘ 的颜色。 */
   const mark = !!hit && !strongColor;
   item.classList.toggle('acgrip-excluded', mark);
-  /* 排除变淡只作用于行内容（标题/发布者/时间等），动作区（.post-actions / td.action）
-   * 保持原生明亮 —— 以前整行设 opacity:0.55 会把操作区按钮一并变淡。 */
+  /* 排除变淡只作用于行内容（标题/发布者/时间等），.post-actions 保持原生明亮。 */
   item.style.removeProperty('opacity');
   for (const child of item.children) {
     if (child === action) { child.style.removeProperty('opacity'); continue; }
@@ -1565,24 +1516,19 @@ function manageExcludeRules() {
 }
 try { GM_registerMenuCommand('排除规则：查看 / 删除', manageExcludeRules); } catch {}
 
-/* ===== 列表条目（兼容新旧两版 acg.rip 页面） =====
- * 旧版：<tr> 行，标题链接在 .title .title a，操作区 td.action。
- * 新版（2026-12 站点升级）：<article> 卡片，标题链接在 .post-title a（/t/N，排除 /team/N），
- * 操作区 .post-actions（种子的 .torrent 链接与「复制磁链」按钮都在里面），时间仍在 <time datetime>，
- * 但 datetime 由秒级时间戳改成了 ISO 8601 字符串。 */
-const LIST_ROW_SELECTOR = 'tr, article';
-const LIST_TITLE_SELECTOR = '.title .title a, .post-title a[href*="/t/"]';
-const LIST_ACTION_SELECTOR = 'td.action, .post-actions';
+/* ===== 列表条目（仅新版 Vue 页面） =====
+ * <article> 卡片，标题链接在 .post-title a[href*="/t/"]（排除 /team/N），
+ * 操作区 .post-actions，时间 <time datetime> 为 ISO 8601 字符串。 */
+const LIST_ROW_SELECTOR = 'article';
+const LIST_TITLE_SELECTOR = '.post-title a[href*="/t/"]';
+const LIST_ACTION_SELECTOR = '.post-actions';
 function getListRows(doc) { return [...gE(LIST_ROW_SELECTOR, 'all', doc ?? document)]; }
 function getListTitleLink(item) { return item ? item.querySelector(LIST_TITLE_SELECTOR) : null; }
 function getListAction(item) { return item ? item.querySelector(LIST_ACTION_SELECTOR) : null; }
-/* 条目的「发布/首条消息」时间戳（毫秒）。datetime 既可能是秒级时间戳，也可能是 ISO 字符串 */
+/* 条目的「发布/首条消息」时间戳（毫秒，ISO 8601） */
 function parseRowDatetime(timeEl) {
   if (!timeEl) return 0;
-  const raw = String(timeEl.getAttribute('datetime') ?? '').trim();
-  if (!raw) return 0;
-  if (/^\d+$/.test(raw)) return Number(raw) * _1s;
-  const t = Date.parse(raw);
+  const t = Date.parse(String(timeEl.getAttribute('datetime') ?? '').trim());
   return Number.isFinite(t) ? t : 0;
 }
 function getRowDatetimeMs(item) { return parseRowDatetime(item ? item.querySelector('time') : null); }
@@ -2129,8 +2075,8 @@ function ruleResourceWeekOffset(key, dh) {
 
 /* ===== 倒计时 ===== */
 async function autoReload() {
-  /* 列表容器：旧版 table.post-index；新版 article 卡片列表（存在 article 即视为列表页） */
-  if (!gE('.post-index') && !gE('article')) return;
+  /* 新版 Vue 列表页：存在 article 卡片才显示倒计时 */
+  if (!gE('article')) return;
   if (display) {
     if (!display.isConnected) mountDisplay(display);
     positionDisplay(display);
@@ -2804,10 +2750,14 @@ async function buildInferredTimes(opts = {}) {
         remaining.delete(key); roundHits++;
         saveInferredCache();
       }
-      /* 规则为空的新增行：从带 "- <集数>" 的发布标题生成通用正则并写入资源时间。
-       * 名称/中文名称按简繁归一比较，生成的正则逐字兼容简繁字形；
+      /* 规则为空的新增行：只认指定发布组（/team/173 = ANi）的链接，
+       * 从带 "- <集数>" 的发布标题生成「发布组 + 名称/中文名称」正则并写入资源时间。
+       * 名称按简繁归一比较、正则逐字兼容简繁字形；
        * 只接受「播出时间前一周 ~ 当前」之间的链接，更早的不尝试匹配。 */
       if (ruleless.length && dt) {
+        const teamLink = item.querySelector(`.post-title a.listing-label[href="${AUTO_RULE_TEAM_HREF}"]`);
+        if (!teamLink) continue;
+        const teamPattern = String(teamLink.textContent || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const matchTitleKey = normMatchKey(title);
         const nowMs = Date.now();
         for (let i = ruleless.length - 1; i >= 0; i--) {
@@ -2817,7 +2767,7 @@ async function buildInferredTimes(opts = {}) {
           const minDt = airDate ? airDate.getTime() - _1w : -Infinity;
           if (dt < minDt || dt > nowMs + _1m) continue;
           const escaped = cand.tokens.map(variantAwarePattern).join('|');
-          const rule = `/.*(?:${escaped}).* - (\\d+)/`;
+          const rule = `/${teamPattern}.*(?:${escaped}).* - (\\d+)/`;
           try { if (!new RegExp(rule.slice(1, -1)).test(title)) continue; } catch { continue; }
           const val = timeToDHHMM(dt);
           if (!isDHHMM(val)) continue;
@@ -3590,7 +3540,7 @@ function buildColumnWidthCss(cols) {
 
 /* ============ 编辑对话框 ============ */
 function showEditDialog() {
-  /* SPA/Turbolinks 换过 body、或脚本被重载过：旧 overlay 已不在文档里，
+  /* SPA 导航换过 DOM、或脚本被重载过：旧 overlay 已不在文档里，
    * 先清掉失效的闭包与监听，否则 _gmEditShow() 只是给游离节点设 display，看不见任何东西 */
   if (_gmEditOverlay && !_gmEditOverlay.isConnected) cleanupStalePanel();
   if (_gmEditShow) { _gmEditShow(); return; }
@@ -4079,21 +4029,6 @@ function showEditDialog() {
       background: #2a2418 !important;
     }
     body.acgrip-split { overflow-x: hidden !important; }
-    body.acgrip-split > header.navbar,
-    body.acgrip-split > header.navbar > .container,
-    body.acgrip-split > .container,
-    body.acgrip-split > .footer {
-      width: 50vw !important;
-      max-width: 50vw !important;
-      box-sizing: border-box;
-    }
-    body.acgrip-split > header.navbar > .container,
-    body.acgrip-split > .container {
-      margin-left: 0 !important;
-      margin-right: auto !important;
-      padding-left: 12px !important;
-      padding-right: 12px !important;
-    }
     /* 新版（2026-12）页面为 Vue 单页：主体是 #app > div > main，header 在 #app 内 */
     body.acgrip-split > #app {
       width: 50vw !important;
